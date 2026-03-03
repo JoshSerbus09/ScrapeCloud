@@ -19,6 +19,8 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 
+from steam_pipeline import _expand_with_stems, _stem
+
 # ---------------------------------------------------------------------------
 # Sentiment groupings
 # ---------------------------------------------------------------------------
@@ -58,6 +60,7 @@ class AnalysisResult:
     disliked: list[ElementScore]       # top negative-lift terms
     distinctive_positive: list[ElementScore]   # TF-IDF-weighted liked
     distinctive_negative: list[ElementScore]   # TF-IDF-weighted disliked
+    all_scores: list[ElementScore]     # full untruncated scored list (for panel rendering)
     # Per-sentiment token totals for display
     sentiment_totals: dict[str, int]   # {sentiment: total_token_count}
     total_reviews: int
@@ -155,7 +158,14 @@ def run_analysis(
     # Build ElementScore for every term that appears in at least one pole
     all_terms = set(corpus_pos.keys()) | set(corpus_neg.keys())
     if extra_stopwords:
-        all_terms -= extra_stopwords
+        # Expand to cover inflectional variants (loved, loving, etc.)
+        blocked_unigrams = _expand_with_stems(extra_stopwords, {t for t in all_terms if " " not in t})
+        blocked_stems = {_stem(w) for w in blocked_unigrams}
+        # Remove any term (unigram or bigram) whose stem — or any component word's stem — is blocked
+        all_terms = {
+            t for t in all_terms
+            if not any(_stem(w) in blocked_stems for w in t.split())
+        }
     scores: list[ElementScore] = []
 
     for term in all_terms:
@@ -221,6 +231,7 @@ def run_analysis(
         disliked=disliked,
         distinctive_positive=distinctive_positive,
         distinctive_negative=distinctive_negative,
+        all_scores=scores,
         sentiment_totals=sentiment_totals,
         total_reviews=total_reviews,
     )

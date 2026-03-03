@@ -556,7 +556,10 @@ class App(ctk.CTk):
         tokens = self._search_var.get().strip().lower().split()
         selected_set = set(self._selected_genres)
 
-        for genre, btn in self._genre_btns.items():
+        for genre in self._all_genres:
+            btn = self._genre_btns.get(genre)
+            if btn is None:
+                continue
             genre_lower = genre.lower()
             visible = not tokens or all(t in genre_lower for t in tokens)
             highlighted = genre in selected_set

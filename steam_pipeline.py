@@ -181,7 +181,7 @@ async def get_appids_for_genre(
     """Fetch games matching a genre/tag from the Steam store search, sorted by review count."""
     cached = _load_tag_cache(genre)
     if cached is not None:
-        return cached
+        return cached[:fetch_limit]
 
     tag_map = _load_tag_id_map()
     tag_id = tag_map.get(genre.lower())
@@ -532,16 +532,18 @@ async def run_fetch_games(
     rate_limiter = RateLimiter(SEARCH_INTERVAL)
     connector = aiohttp.TCPConnector(limit=CONCURRENCY, ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
+        # When min_reviews filtering is needed we fetch more candidates so there's
+        # room after filtering; otherwise we only need max_games per tag.
+        candidates_per_tag = max_games * 3 if min_reviews > 0 else max_games
         print(f"Searching Steam store for genres/tags: {', '.join(genres)}")
         genre_results = await asyncio.gather(
-            *[get_appids_for_genre(session, g, rate_limiter) for g in genres]
+            *[get_appids_for_genre(session, g, rate_limiter, fetch_limit=candidates_per_tag) for g in genres]
         )
 
         if min_reviews > 0:
             # Deduplicate candidates across all tag lists before enriching, so we don't
             # waste rate-limited requests on the same game fetched via multiple tags.
-            # Take top (max_games * 3) per tag as candidates.
-            candidates_per_tag = max_games * 3
+            # candidates_per_tag already computed above.
             rev_rate_limiter = RateLimiter(REVIEWS_INTERVAL)
 
             # Build per-tag candidate lists (preserving order), deduped globally
@@ -549,7 +551,7 @@ async def run_fetch_games(
             per_tag_candidates: list[list[dict]] = []
             for lst in genre_results:
                 tag_candidates = []
-                for g in lst[:candidates_per_tag]:
+                for g in lst:
                     if g["appid"] not in seen_appids:
                         seen_appids.add(g["appid"])
                         tag_candidates.append(g)
@@ -774,6 +776,43 @@ def _merge_buckets(game_buckets: dict[str, dict[str, Counter]]) -> dict[str, Cou
     return merged
 
 
+def _stem(word: str) -> str:
+    """Minimal suffix-stripping stemmer (no external deps).
+
+    Strips common English inflectional suffixes so that blacklisted terms
+    also block their variants (love → loved, loving, lover, loves, etc.).
+    Not perfect, but good enough for user-supplied exclude terms.
+    """
+    stem = word
+    # Order matters — try longest suffixes first.
+    for suffix in ("ingly", "ation", "ness", "ment", "edly",
+                   "ing", "ion", "ful", "ous", "ive", "ize", "ise",
+                   "ed", "er", "es", "ly", "al", "en", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            stem = word[: -len(suffix)]
+            # Drop trailing double consonant produced by doubling rule (e.g. running→runn→run)
+            if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in "aeiou":
+                stem = stem[:-1]
+            break
+    # Normalize silent-e drop: love→lov, loving→lov — so bare word and derived forms match
+    if stem.endswith("e") and len(stem) > 3:
+        stem = stem[:-1]
+    return stem
+
+
+def _expand_with_stems(user_terms: set[str], vocab: set[str]) -> set[str]:
+    """Expand *user_terms* to include all *vocab* words that share the same stem.
+
+    E.g. blacklisting 'love' also blocks 'loved', 'loving', 'lover', 'loves'.
+    """
+    target_stems = {_stem(t) for t in user_terms}
+    expanded = set(user_terms)
+    for word in vocab:
+        if _stem(word) in target_stems:
+            expanded.add(word)
+    return expanded
+
+
 def _filter_counter(counter: Counter, extra_stopwords: set[str]) -> Counter:
     """Return a new Counter with extra_stopwords keys removed."""
     return Counter({w: c for w, c in counter.items() if w not in extra_stopwords})
@@ -819,6 +858,10 @@ def run_wordclouds(
             subtitle += f"   |   Games: {games_str}"
 
     raw_buckets = _merge_buckets(game_buckets)
+    # Expand user-supplied stopwords to cover inflectional variants (loved, loving, etc.)
+    if user_stopwords:
+        vocab = {w for c in raw_buckets.values() for w in c}
+        extra_stopwords = _expand_with_stems(extra_stopwords, vocab)
     buckets = {s: _filter_counter(c, extra_stopwords) for s, c in raw_buckets.items()}
     output_paths: dict[str, str | None] = {}
 
