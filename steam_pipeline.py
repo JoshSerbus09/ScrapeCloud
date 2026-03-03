@@ -4,14 +4,20 @@
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import aiohttp
-import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use("Agg")  # non-interactive backend — required before any other matplotlib import
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from wordcloud import WordCloud
 
 # ---------------------------------------------------------------------------
@@ -20,26 +26,29 @@ from wordcloud import WordCloud
 
 DATA_DIR = Path("data")
 OUTPUT_DIR = Path("output")
-RAW_PATH = DATA_DIR / "reviews_raw.json"
-CLEAN_PATH = DATA_DIR / "reviews_clean.json"
-GAME_CACHE_DIR = DATA_DIR / "game_cache"
-
-RAW_MAX_AGE_SECONDS = 86_400  # 1 day
-
+TAG_CACHE_DIR = DATA_DIR / "tag_cache"
+REVIEW_CACHE_DIR = DATA_DIR / "review_cache"
+TAG_CACHE_TTL = 86400  # 24 hours
 
 # ---------------------------------------------------------------------------
 # Scraper
 # ---------------------------------------------------------------------------
 
-STEAMSPY_BASE = "https://steamspy.com/api.php"
+STEAM_SEARCH_URL = "https://store.steampowered.com/search/results/"
 REVIEWS_URL = "https://store.steampowered.com/appreviews/{appid}"
+GENRES_CACHE_PATH = DATA_DIR / "genres.json"
 
 CONCURRENCY = 5
-REQUEST_INTERVAL = 1.0
+SEARCH_INTERVAL = 1.0
+REVIEWS_INTERVAL = 0.25
+# Worker process/thread caps — prevent runaway RAM on machines with many cores
+_CPU_COUNT = os.cpu_count() or 2
+PROCESS_WORKERS = max(1, min(4, _CPU_COUNT - 1))  # leave one core for main + aiohttp
+WORDCLOUD_THREADS = max(1, min(4, _CPU_COUNT))
 
 
 class RateLimiter:
-    def __init__(self, interval: float = REQUEST_INTERVAL) -> None:
+    def __init__(self, interval: float) -> None:
         self._interval = interval
         self._lock = asyncio.Lock()
         self._last = 0.0
@@ -84,232 +93,196 @@ async def get_json(
     return None
 
 
+def _load_tag_cache(genre: str) -> list[dict] | None:
+    slug = re.sub(r"[^a-z0-9_]", "_", genre.lower())
+    p = TAG_CACHE_DIR / f"{slug}.json"
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if time.time() - data.get("ts", 0) < TAG_CACHE_TTL:
+                print(f"  [tag_cache] hit for {genre!r} ({len(data['games'])} games)", file=sys.stderr)
+                return data["games"]
+            print(f"  [tag_cache] stale for {genre!r}, re-fetching", file=sys.stderr)
+        except (json.JSONDecodeError, OSError, KeyError):
+            pass
+    return None
+
+
+def _save_tag_cache(genre: str, games: list[dict]) -> None:
+    TAG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9_]", "_", genre.lower())
+    p = TAG_CACHE_DIR / f"{slug}.json"
+    p.write_text(json.dumps({"ts": time.time(), "games": games}), encoding="utf-8")
+
+
+def _load_review_cache(appid: int) -> dict | None:
+    """Return cached review data for a game, or None if not cached."""
+    p = REVIEW_CACHE_DIR / f"{appid}.json"
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        # Restore Counters from plain dicts
+        data["buckets"] = {k: Counter(v) for k, v in data["buckets"].items()}
+        data["bigrams"] = {k: Counter(v) for k, v in data["bigrams"].items()}
+        return data
+    except (json.JSONDecodeError, OSError, KeyError):
+        return None
+
+
+def _save_review_cache(
+    appid: int,
+    game_name: str,
+    last_review_ts: int,
+    review_count: int,
+    buckets: dict[str, Counter],
+    bigrams: dict[str, Counter],
+) -> None:
+    REVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    p = REVIEW_CACHE_DIR / f"{appid}.json"
+    p.write_text(
+        json.dumps({
+            "appid": appid,
+            "game_name": game_name,
+            "last_review_ts": last_review_ts,
+            "review_count": review_count,
+            "buckets": {k: dict(v) for k, v in buckets.items()},
+            "bigrams": {k: dict(v) for k, v in bigrams.items()},
+        }),
+        encoding="utf-8",
+    )
+
+
+def _load_tag_id_map() -> dict[str, int]:
+    """Return {name_lower: tag_id} from genres.json cache."""
+    if not GENRES_CACHE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(GENRES_CACHE_PATH.read_text(encoding="utf-8"))
+        result: dict[str, int] = {}
+        for entry in data.get("genres", []):
+            result[entry["name"].lower()] = int(entry["id"])
+        for entry in data.get("tags", []):
+            result[entry["name"].lower()] = int(entry["id"])
+        return result
+    except (json.JSONDecodeError, OSError, KeyError, ValueError):
+        return {}
+
+
+_APPID_RE = re.compile(r"/apps/(\d+)/")
+
+
 async def get_appids_for_genre(
     session: aiohttp.ClientSession,
     genre: str,
     rate_limiter: RateLimiter,
+    fetch_limit: int = 500,
 ) -> list[dict]:
-    for request_type in ("genre", "tag"):
-        data = await get_json(
-            session,
-            STEAMSPY_BASE,
-            {"request": request_type, request_type: genre},
-            rate_limiter,
-        )
-        if data and isinstance(data, dict) and data:
-            return [
-                {"appid": int(appid), "name": info.get("name", f"App {appid}")}
-                for appid, info in data.items()
-                if appid.isdigit()
-            ]
-    print(f"  [warning] No games found for '{genre}'", file=sys.stderr)
-    return []
-
-
-def _game_cache_path(appid: int) -> Path:
-    return GAME_CACHE_DIR / f"{appid}.json"
-
-
-def _load_game_cache(appid: int) -> list[dict] | None:
-    p = _game_cache_path(appid)
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return None
-    return None
-
-
-def _save_game_cache(appid: int, reviews: list[dict]) -> None:
-    GAME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    _game_cache_path(appid).write_text(
-        json.dumps(reviews, ensure_ascii=False), encoding="utf-8"
-    )
-
-
-async def fetch_reviews_for_game(
-    session: aiohttp.ClientSession,
-    appid: int,
-    game_name: str,
-    target_count: int,
-    rate_limiter: RateLimiter,
-) -> list[dict]:
-    cached = _load_game_cache(appid)
+    """Fetch games matching a genre/tag from the Steam store search, sorted by review count."""
+    cached = _load_tag_cache(genre)
     if cached is not None:
-        print(f"  [{game_name}] loaded {len(cached)} reviews from cache")
         return cached
 
-    url = REVIEWS_URL.format(appid=appid)
-    base_params = {
-        "json": 1,
-        "filter": "all",
-        "language": "english",
-        "num_per_page": 100,
-        "purchase_type": "all",
-    }
+    tag_map = _load_tag_id_map()
+    tag_id = tag_map.get(genre.lower())
+    if tag_id is None:
+        print(f"  [warning] No tag ID found for '{genre}' — skipping", file=sys.stderr)
+        return []
 
-    collected: list[dict] = []
-    cursor = "*"
-    seen_cursors: set[str] = set()
-
-    while len(collected) < target_count:
-        params = {**base_params, "cursor": cursor}
-        data = await get_json(session, url, params, rate_limiter)
-
-        if not data or data.get("success") != 1:
-            print(f"  [warning] Failed to fetch reviews for {game_name} (appid={appid})", file=sys.stderr)
-            break
-
-        reviews = data.get("reviews", [])
-        if not reviews:
-            break
-
-        next_cursor = data.get("cursor", "")
-        if next_cursor in seen_cursors:
-            break
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-
-        query_summary = data.get("query_summary", {})
-        game_review_score_desc = query_summary.get("review_score_desc", "")
-
-        remaining = target_count - len(collected)
-        for review in reviews[:remaining]:
-            collected.append({
-                "appid": appid,
-                "game_name": game_name,
-                "game_review_score_desc": game_review_score_desc,
-                "review": review.get("review", ""),
-                "voted_up": review.get("voted_up", False),
-                "weighted_vote_score": review.get("weighted_vote_score", "0"),
-                "votes_up": review.get("votes_up", 0),
-                "timestamp_created": review.get("timestamp_created", 0),
-                "playtime_forever": review.get("author", {}).get("playtime_forever", 0),
-            })
-
-        if len(collected) >= target_count:
-            break
-
-    print(f"  [{game_name}] fetched {len(collected)} reviews")
-    if collected:
-        _save_game_cache(appid, collected)
-    return collected
-
-
-async def run_fetch_games(
-    genres: list[str],
-    max_games: int,
-) -> list[dict]:
-    """Query SteamSpy for games matching the given genres. Returns list of {appid, name} dicts."""
-    rate_limiter = RateLimiter()
-    connector = aiohttp.TCPConnector(limit=CONCURRENCY, ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        print(f"Searching SteamSpy for genres: {', '.join(genres)}")
-        genre_results = await asyncio.gather(
-            *[get_appids_for_genre(session, g, rate_limiter) for g in genres]
-        )
-
+    print(f"  [steam] searching tag={genre!r} (id={tag_id})", file=sys.stderr)
+    results: list[dict] = []
     seen: set[int] = set()
-    all_games: list[dict] = []
-    for game_list in genre_results:
-        for game in game_list:
-            if game["appid"] not in seen:
-                seen.add(game["appid"])
-                all_games.append(game)
+    start = 0
 
-    if not all_games:
-        raise ValueError("No games found for any of the specified genres.")
+    while len(results) < fetch_limit:
+        params = {
+            "tags": tag_id,
+            "sort_by": "Reviews_DESC",
+            "count": 50,
+            "start": start,
+            "json": 1,
+            "ndl": 1,
+        }
+        data = await get_json(session, STEAM_SEARCH_URL, params, rate_limiter)
+        if not data:
+            break
+        items = data.get("items", [])
+        if not items:
+            break
+        for item in items:
+            m = _APPID_RE.search(item.get("logo", ""))
+            if not m:
+                continue
+            appid = int(m.group(1))
+            if appid in seen:
+                continue
+            seen.add(appid)
+            results.append({
+                "appid": appid,
+                "name": item.get("name", f"App {appid}"),
+                "reviews": 0,  # populated lazily via review summary
+            })
+        start += len(items)
+        if len(items) < 50:
+            break
 
-    all_games = all_games[:max_games]
-    print(f"Found {len(all_games)} unique games (capped at {max_games}).")
-    return all_games
+    print(f"  [steam] tag={genre!r} -> {len(results)} games", file=sys.stderr)
+    if results:
+        _save_tag_cache(genre, results)
+    return results
 
-
-async def run_fetch_reviews(
-    games: list[dict],
-    reviews_per_game: int,
-) -> tuple[list[dict], list[str]]:
-    """Fetch reviews for a list of games and save to RAW_PATH. Returns (reviews, game_names)."""
-    semaphore = asyncio.Semaphore(CONCURRENCY)
-    rate_limiter = RateLimiter()
-
-    connector = aiohttp.TCPConnector(limit=CONCURRENCY, ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        print(f"Fetching reviews for {len(games)} games…")
-
-        async def fetch_with_semaphore(game: dict) -> list[dict]:
-            async with semaphore:
-                return await fetch_reviews_for_game(
-                    session,
-                    game["appid"],
-                    game["name"],
-                    reviews_per_game,
-                    rate_limiter,
-                )
-
-        results = await asyncio.gather(*[fetch_with_semaphore(g) for g in games])
-
-    all_reviews: list[dict] = [r for batch in results for r in batch]
-    game_names: list[str] = [g["name"] for g in games]
-
-    RAW_PATH.parent.mkdir(parents=True, exist_ok=True)
-    RAW_PATH.write_text(json.dumps(all_reviews, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\nTotal reviews collected: {len(all_reviews)}")
-    print(f"Saved to {RAW_PATH}")
-    return all_reviews, game_names
-
-
-async def run_scraper(
-    genres: list[str],
-    max_games: int,
-    reviews_per_game: int,
-) -> tuple[list[dict], list[str]]:
-    """Convenience wrapper: fetch games then reviews. Returns (reviews, game_names)."""
-    games = await run_fetch_games(genres, max_games)
-    return await run_fetch_reviews(games, reviews_per_game)
-
-
-def raw_data_is_fresh() -> bool:
-    """Return True if RAW_PATH exists and was modified within the last day."""
-    if not RAW_PATH.exists():
-        return False
-    age = time.time() - RAW_PATH.stat().st_mtime
-    return age < RAW_MAX_AGE_SECONDS
 
 
 # ---------------------------------------------------------------------------
-# Normalizer
+# Normalizer (inline — no file I/O)
 # ---------------------------------------------------------------------------
 
 # fmt: off
 STOPWORDS: set[str] = {
-    "the", "and", "for", "that", "this", "with", "you", "are", "was",
-    "but", "not", "have", "had", "has", "its", "they", "from", "been",
-    "will", "would", "could", "should", "there", "their", "what", "when",
-    "your", "all", "out", "about", "who", "more", "into", "than", "then",
-    "some", "her", "him", "his", "she", "they", "them", "which", "were",
-    "our", "any", "may", "can", "did", "how", "now", "way", "off",
-    "too", "use", "each", "other", "see", "after", "before", "over",
-    "under", "where", "while", "only", "own", "same", "few", "both",
-    "through", "during", "between", "down", "here", "those", "just",
-    "because", "against", "without", "does", "doing", "being", "every",
-    "most", "these", "until", "above", "below", "having", "put", "say",
-    "said", "take", "come", "came", "give", "gave", "find", "keep",
-    "let", "seem", "show", "set", "long", "large", "hand", "high",
-    "place", "old", "small", "large", "next", "never", "such", "man",
-    "men", "world", "life", "might", "again", "upon", "three", "four",
-    "five", "also", "back", "even", "still", "around", "another",
-    "move", "right", "left", "side", "else", "something", "nothing",
-    "anything", "everything", "though", "although", "always", "since",
-    "however", "either", "nor", "neither", "whether",
+    # articles / determiners
+    "the", "a", "an",
+    # conjunctions / prepositions
+    "and", "but", "or", "nor", "so", "yet", "for", "with", "into",
+    "from", "about", "against", "between", "through", "during", "before",
+    "after", "above", "below", "over", "under", "again", "around",
+    "upon", "without", "because", "although", "though", "since",
+    "however", "whether", "either", "neither", "than", "then", "else",
+    # pronouns
+    "you", "your", "yours", "they", "them", "their", "theirs",
+    "she", "her", "hers", "him", "his", "our", "ours",
+    "who", "which", "what", "that", "this", "these", "those",
+    # common verbs / auxiliaries
+    "are", "was", "were", "been", "being", "have", "has", "had",
+    "having", "will", "would", "could", "should", "may", "might",
+    "can", "did", "does", "doing", "just", "also", "now", "way",
+    "not", "here", "there", "where", "when", "while", "how",
+    "say", "said", "take", "come", "came", "give", "gave", "find",
+    "keep", "let", "seem", "show", "set", "move", "put", "use",
+    "see", "get", "got", "go", "going", "back", "down", "off",
+    "out", "own", "still", "even", "each", "both", "few", "some",
+    "any", "all", "more", "most", "same", "such", "only", "every",
+    "make", "made", "need", "want", "know", "think", "feel",
+    # collapsed contractions (apostrophe stripped before punctuation removal)
+    "dont", "cant", "wont", "wouldnt", "couldnt", "shouldnt",
+    "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "havent",
+    "hasnt", "hadnt", "im", "ive", "ill", "id", "youre", "youve",
+    "youll", "youd", "theyre", "theyve", "theyll", "weve",
+    "itll", "its",
+    # filler / review-speak
+    "its", "it", "lot", "bit", "kind", "sort", "well", "right",
+    "left", "side", "old", "new", "small", "large", "long", "high",
+    "hand", "place", "man", "men", "world", "life", "three", "four",
+    "five", "one", "two", "much", "very", "little", "next", "last",
+    "first", "second", "never", "always", "ever", "until", "upon",
+    "nothing", "something", "anything", "everything",
+    # Steam / review meta
     "game", "games", "play", "played", "playing", "player", "players",
     "steam", "review", "reviews", "hours", "hour", "time", "fun",
-    "good", "bad", "really", "like", "get", "got", "one", "make",
-    "made", "much", "very", "feel", "lot", "little", "better", "want",
-    "think", "know", "well", "great", "best", "new", "need", "go",
-    "going", "able", "buy", "bought", "worth", "price", "recommend",
-    "recommended", "definitely", "overall", "experience", "pretty",
-    "quite", "actually", "honestly", "personally", "basically", "totally",
+    "good", "bad", "really", "like", "better", "worth", "price",
+    "buy", "bought", "recommend", "recommended", "definitely",
+    "overall", "experience", "pretty", "quite", "actually",
+    "honestly", "personally", "basically", "totally", "great", "best",
+    "able", "also", "another", "around", "back", "even", "still",
 }
 # fmt: on
 
@@ -337,49 +310,368 @@ def assign_sentiment(voted_up: bool, score_raw: str | float) -> str:
     return "mostly_positive" if voted_up else "mostly_negative"
 
 
-def clean_text(text: str) -> list[str]:
-    text = re.sub(r"https?://\S+|www\.\S+", " ", text)
+_RE_URL        = re.compile(r"https?://\S+|www\.\S+")
+_RE_APOSTROPHE = re.compile(r"'")
+_RE_NON_ALPHA  = re.compile(r"[^a-z\s]")
+_RE_WHITESPACE = re.compile(r"\s+")
+
+
+def _clean_batch(texts: list[str]) -> list[tuple[list[str], list[str]]]:
+    """Process a batch of raw review texts. Called in a worker process."""
+    return [clean_text(t) for t in texts]
+
+
+def clean_text(text: str, extra_stopwords: set[str] = frozenset()) -> tuple[list[str], list[str]]:
+    """Return (unigrams, bigrams) after cleaning.
+
+    Bigrams are formed from adjacent unigrams that survive stopword filtering,
+    so each component word is already meaningful (e.g. "open world", "skill tree").
+    """
+    text = _RE_URL.sub(" ", text)
     text = text.lower()
-    text = re.sub(r"[^a-z\s]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return [tok for tok in text.split() if len(tok) >= 3 and tok not in STOPWORDS]
+    text = _RE_APOSTROPHE.sub("", text)   # collapse contractions: don't → dont
+    text = _RE_NON_ALPHA.sub(" ", text)   # strip remaining punctuation
+    text = _RE_WHITESPACE.sub(" ", text).strip()
+    stop = STOPWORDS if not extra_stopwords else STOPWORDS | extra_stopwords
+    tokens = [tok for tok in text.split() if len(tok) >= 3 and tok not in stop]
+    bigrams = [f"{tokens[i]} {tokens[i+1]}" for i in range(len(tokens) - 1)]
+    return tokens, bigrams
 
 
-def run_normalizer(raw: list[dict]) -> list[dict]:
-    """Normalize raw reviews, save to CLEAN_PATH, return cleaned list."""
-    cleaned: list[dict] = []
-    skipped = 0
+# ---------------------------------------------------------------------------
+# Streaming review fetcher — normalizes each batch, accumulates Counters only
+# ---------------------------------------------------------------------------
 
-    for review in raw:
-        text = review.get("review", "") or ""
-        if len(text.strip()) < 10:
-            skipped += 1
-            continue
+async def _fetch_review_pass(
+    session: aiohttp.ClientSession,
+    url: str,
+    base_params: dict,
+    review_type: str,
+    rate_limiter: RateLimiter,
+    game_name: str,
+    on_review_count: Callable[[int], None] | None,
+    executor: ProcessPoolExecutor,
+    since_ts: int = 0,
+) -> tuple[int, dict[str, Counter], dict[str, Counter], int]:
+    """Fetch one sentiment pass (positive or negative) for a game.
 
-        tokens = clean_text(text)
-        if not tokens:
-            skipped += 1
-            continue
+    If since_ts > 0, fetches only reviews newer than that timestamp (incremental).
+    Returns (count, unigram_buckets, bigram_buckets, newest_ts).
+    Text cleaning is offloaded to a ProcessPoolExecutor per page batch.
+    """
+    buckets: dict[str, Counter] = {s: Counter() for s in SENTIMENT_ORDER}
+    bigram_buckets: dict[str, Counter] = {s: Counter() for s in SENTIMENT_ORDER}
+    cursor = "*"
+    seen_cursors: set[str] = set()
+    type_count = 0
+    newest_ts = since_ts
+    loop = asyncio.get_running_loop()
+    # When fetching incrementally, use recency filter so pages are time-ordered
+    incremental = since_ts > 0
+    effective_params = dict(base_params)
+    if incremental:
+        effective_params["filter"] = "recent"
 
-        cleaned.append({
-            "appid": review.get("appid"),
-            "game_name": review.get("game_name", ""),
-            "game_review_score_desc": review.get("game_review_score_desc", ""),
-            "sentiment": assign_sentiment(
-                voted_up=bool(review.get("voted_up", False)),
-                score_raw=review.get("weighted_vote_score", "0"),
-            ),
-            "tokens": tokens,
-            "voted_up": bool(review.get("voted_up", False)),
-            "weighted_vote_score": float(review.get("weighted_vote_score", 0) or 0),
-            "playtime_forever": review.get("playtime_forever", 0),
-        })
+    while True:
+        params = {**effective_params, "review_type": review_type, "cursor": cursor}
+        data = await get_json(session, url, params, rate_limiter)
 
-    CLEAN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CLEAN_PATH.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"  {len(cleaned)} reviews kept, {skipped} skipped (too short or empty)")
-    print(f"  Saved to {CLEAN_PATH}")
-    return cleaned
+        if not data or data.get("success") != 1:
+            print(f"  [warning] Failed to fetch {review_type} reviews for {game_name}", file=sys.stderr)
+            break
+
+        reviews = data.get("reviews", [])
+        if not reviews:
+            break
+
+        next_cursor = data.get("cursor", "")
+        if next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+        # When incremental, drop reviews at or before the cutoff; stop page if all old
+        if incremental:
+            new_reviews = [r for r in reviews if r.get("timestamp_created", 0) > since_ts]
+            if not new_reviews:
+                break
+            page_reviews = new_reviews
+        else:
+            page_reviews = reviews
+
+        # Extract metadata before offloading text processing
+        meta = [
+            (bool(r.get("voted_up", False)), r.get("weighted_vote_score", "0"))
+            for r in page_reviews
+        ]
+        texts = [r.get("review", "") or "" for r in page_reviews]
+        timestamps = [r.get("timestamp_created", 0) for r in page_reviews]
+
+        # Offload entire page's text cleaning to a worker process
+        cleaned: list[tuple[list[str], list[str]]] = await loop.run_in_executor(
+            executor, _clean_batch, texts
+        )
+
+        batch_count = 0
+        for ts, (text_len_ok, (voted_up, score)), (tokens, bigrams) in zip(
+            timestamps,
+            ((len(t.strip()) >= 10, m) for t, m in zip(texts, meta)),
+            cleaned,
+        ):
+            if not text_len_ok or not tokens:
+                continue
+            sentiment = assign_sentiment(voted_up, score)
+            buckets[sentiment].update(tokens)
+            bigram_buckets[sentiment].update(bigrams)
+            type_count += 1
+            batch_count += 1
+            if ts > newest_ts:
+                newest_ts = ts
+
+        if on_review_count and batch_count:
+            on_review_count(batch_count)
+
+    return type_count, buckets, bigram_buckets, newest_ts
+
+
+async def fetch_reviews_for_game(
+    session: aiohttp.ClientSession,
+    appid: int,
+    game_name: str,
+    rate_limiter: RateLimiter,
+    executor: ProcessPoolExecutor,
+    on_game_done: Callable[[str, int], None] | None = None,
+    on_review_count: Callable[[int], None] | None = None,
+) -> tuple[int, dict[str, Counter], dict[str, Counter]]:
+    """Fetch, normalize, and aggregate reviews for one game.
+
+    Loads from cache if available and fetches only reviews newer than the last
+    cached timestamp. Returns (review_count, unigram_buckets, bigram_buckets).
+    Positive and negative passes run concurrently.
+    """
+    url = REVIEWS_URL.format(appid=appid)
+    base_params = {
+        "json": 1,
+        "filter": "all",
+        "language": "english",
+        "num_per_page": 100,
+        "purchase_type": "all",
+    }
+
+    cached = _load_review_cache(appid)
+    since_ts = cached["last_review_ts"] if cached else 0
+    if cached:
+        print(f"  [{game_name}] cache hit — fetching reviews after ts={since_ts}", file=sys.stderr)
+    else:
+        print(f"  [{game_name}] no cache — full fetch", file=sys.stderr)
+
+    # Run both passes concurrently — each has its own cursor state and they
+    # hit different review_type endpoints, so there's no shared mutable state.
+    (pos_count, pos_buckets, pos_bigrams, pos_ts), (neg_count, neg_buckets, neg_bigrams, neg_ts) = (
+        await asyncio.gather(
+            _fetch_review_pass(session, url, base_params, "positive", rate_limiter, game_name, on_review_count, executor, since_ts=since_ts),
+            _fetch_review_pass(session, url, base_params, "negative", rate_limiter, game_name, on_review_count, executor, since_ts=since_ts),
+        )
+    )
+
+    buckets: dict[str, Counter] = {s: Counter() for s in SENTIMENT_ORDER}
+    bigrams: dict[str, Counter] = {s: Counter() for s in SENTIMENT_ORDER}
+    for s in SENTIMENT_ORDER:
+        buckets[s].update(pos_buckets[s])
+        buckets[s].update(neg_buckets[s])
+        bigrams[s].update(pos_bigrams[s])
+        bigrams[s].update(neg_bigrams[s])
+
+    new_reviews = pos_count + neg_count
+
+    # Merge with cached counters if present
+    if cached:
+        for s in SENTIMENT_ORDER:
+            buckets[s].update(cached["buckets"].get(s, Counter()))
+            bigrams[s].update(cached["bigrams"].get(s, Counter()))
+        total_count = cached["review_count"] + new_reviews
+        label = f"  [{game_name}] +{new_reviews:,} new reviews (total {total_count:,})"
+    else:
+        total_count = new_reviews
+        label = f"  [{game_name}] fetched {total_count:,} reviews"
+
+    newest_ts = max(pos_ts, neg_ts, since_ts)
+    if new_reviews > 0 or not cached:
+        _save_review_cache(appid, game_name, newest_ts, total_count, buckets, bigrams)
+
+    print(label)
+    if on_game_done:
+        on_game_done(game_name, total_count)
+
+    return total_count, buckets, bigrams
+
+
+async def _fetch_review_count(
+    session: aiohttp.ClientSession,
+    appid: int,
+    rate_limiter: RateLimiter,
+) -> int:
+    """Return total review count for a game via the review summary API."""
+    params = {"json": 1, "num_per_page": 0, "language": "all"}
+    data = await get_json(session, REVIEWS_URL.format(appid=appid), params, rate_limiter)
+    if data:
+        return data.get("query_summary", {}).get("total_reviews", 0)
+    return 0
+
+
+async def run_fetch_games(
+    genres: list[str],
+    max_games: int,
+    min_reviews: int = 0,
+) -> list[dict]:
+    """Fetch games from the Steam store matching the given genres/tags.
+
+    Results are round-robin merged across all tags so each tag contributes equally.
+    When min_reviews > 0, review counts are fetched for candidate games and used to filter.
+    """
+    rate_limiter = RateLimiter(SEARCH_INTERVAL)
+    connector = aiohttp.TCPConnector(limit=CONCURRENCY, ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        print(f"Searching Steam store for genres/tags: {', '.join(genres)}")
+        genre_results = await asyncio.gather(
+            *[get_appids_for_genre(session, g, rate_limiter) for g in genres]
+        )
+
+        if min_reviews > 0:
+            # Deduplicate candidates across all tag lists before enriching, so we don't
+            # waste rate-limited requests on the same game fetched via multiple tags.
+            # Take top (max_games * 3) per tag as candidates.
+            candidates_per_tag = max_games * 3
+            rev_rate_limiter = RateLimiter(REVIEWS_INTERVAL)
+
+            # Build per-tag candidate lists (preserving order), deduped globally
+            seen_appids: set[int] = set()
+            per_tag_candidates: list[list[dict]] = []
+            for lst in genre_results:
+                tag_candidates = []
+                for g in lst[:candidates_per_tag]:
+                    if g["appid"] not in seen_appids:
+                        seen_appids.add(g["appid"])
+                        tag_candidates.append(g)
+                per_tag_candidates.append(tag_candidates)
+
+            # Flatten, enrich all concurrently, then re-split by tag
+            flat = [g for lst in per_tag_candidates for g in lst]
+
+            async def enrich(game: dict) -> dict:
+                count = await _fetch_review_count(session, game["appid"], rev_rate_limiter)
+                return {**game, "reviews": count}
+
+            flat_enriched = await asyncio.gather(*[enrich(g) for g in flat])
+
+            # Re-split enriched results back into per-tag lists
+            enriched_by_tag: list[list[dict]] = []
+            idx = 0
+            for tag_candidates in per_tag_candidates:
+                n = len(tag_candidates)
+                enriched_by_tag.append(list(flat_enriched[idx:idx + n]))
+                idx += n
+            genre_results = enriched_by_tag
+
+    # Deduplicate across tag lists before applying min_reviews filter and cap
+    seen_appids_global: set[int] = set()
+    deduped_results: list[list[dict]] = []
+    for lst in genre_results:
+        deduped: list[dict] = []
+        for g in lst:
+            if g["appid"] not in seen_appids_global:
+                seen_appids_global.add(g["appid"])
+                deduped.append(g)
+        deduped_results.append(deduped)
+
+    filtered_results = [
+        [g for g in lst if g.get("reviews", 0) >= min_reviews]
+        for lst in deduped_results
+    ]
+
+    # Round-robin across tag result lists so every tag contributes games equally
+    merged: list[dict] = []
+    iterators = [iter(lst) for lst in filtered_results]
+    while len(merged) < max_games and iterators:
+        exhausted = []
+        for it in iterators:
+            if len(merged) >= max_games:
+                break
+            game = next(it, None)
+            if game is None:
+                exhausted.append(it)
+                continue
+            merged.append(game)
+        for it in exhausted:
+            iterators.remove(it)
+
+    if not merged:
+        raise ValueError(
+            f"No games found for any of the specified genres"
+            + (f" with at least {min_reviews} reviews." if min_reviews else ".")
+        )
+
+    print(f"Found {len(merged)} unique games (capped at {max_games}, min reviews: {min_reviews}).")
+    return merged
+
+
+async def run_fetch_reviews(
+    games: list[dict],
+    on_game_done: Callable[[str, int], None] | None = None,
+    on_review_count: Callable[[int], None] | None = None,
+) -> tuple[dict[str, int], dict[str, dict[str, Counter]], dict[str, dict[str, Counter]], list[str]]:
+    """Fetch and aggregate reviews for a list of games.
+
+    Uses per-game cache: full fetch on first run, incremental on subsequent runs.
+    Returns (game_review_counts, game_buckets, game_bigrams, game_names).
+    """
+    semaphore = asyncio.Semaphore(CONCURRENCY)
+    rate_limiter = RateLimiter(REVIEWS_INTERVAL)
+
+    connector = aiohttp.TCPConnector(limit=CONCURRENCY * 2, ssl=False)
+    with ProcessPoolExecutor(max_workers=PROCESS_WORKERS) as executor:
+        async with aiohttp.ClientSession(connector=connector) as session:
+            print(f"Fetching reviews for {len(games)} games…")
+
+            async def fetch_with_semaphore(game: dict) -> tuple[str, int, dict[str, Counter], dict[str, Counter]]:
+                async with semaphore:
+                    count, buckets, bigrams = await fetch_reviews_for_game(
+                        session,
+                        game["appid"],
+                        game["name"],
+                        rate_limiter,
+                        executor,
+                        on_game_done=on_game_done,
+                        on_review_count=on_review_count,
+                    )
+                    return game["name"], count, buckets, bigrams
+
+            results = await asyncio.gather(*[fetch_with_semaphore(g) for g in games])
+
+    game_review_counts: dict[str, int] = {}
+    game_buckets: dict[str, dict[str, Counter]] = {}
+    game_bigrams: dict[str, dict[str, Counter]] = {}
+    game_names: list[str] = []
+
+    for name, count, buckets, bigrams in results:
+        game_review_counts[name] = count
+        game_buckets[name] = buckets
+        game_bigrams[name] = bigrams
+        game_names.append(name)
+
+    total = sum(game_review_counts.values())
+    print(f"\nTotal reviews collected: {total}")
+    return game_review_counts, game_buckets, game_bigrams, game_names
+
+
+async def run_scraper(
+    genres: list[str],
+    max_games: int,
+    min_reviews: int = 0,
+) -> tuple[dict[str, int], dict[str, dict[str, Counter]], dict[str, dict[str, Counter]], list[str]]:
+    """Convenience wrapper: fetch games then reviews."""
+    games = await run_fetch_games(genres, max_games, min_reviews=min_reviews)
+    return await run_fetch_reviews(games)
 
 
 # ---------------------------------------------------------------------------
@@ -424,15 +716,6 @@ WORDCLOUD_MAX_WORDS = 200
 ALL_SENTIMENT_COLORMAP = "Blues"
 
 
-def build_word_counts(reviews: list[dict]) -> Counter:
-    counts: Counter = Counter()
-    for review in reviews:
-        tokens = review.get("tokens", [])
-        if isinstance(tokens, list):
-            counts.update(tokens)
-    return counts
-
-
 def generate_wordcloud(
     word_counts: Counter,
     title: str,
@@ -456,7 +739,11 @@ def generate_wordcloud(
         collocations=False,
     ).generate_from_frequencies(word_counts)
 
-    fig, ax = plt.subplots(figsize=(WORDCLOUD_WIDTH / 100, WORDCLOUD_HEIGHT / 100), dpi=100)
+    # Use the OO API (Figure + FigureCanvasAgg) — no pyplot global state,
+    # safe to call from multiple threads simultaneously.
+    fig = Figure(figsize=(WORDCLOUD_WIDTH / 100, WORDCLOUD_HEIGHT / 100), dpi=100)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
     ax.imshow(wc, interpolation="bilinear")
     ax.axis("off")
     ax.set_title(
@@ -473,16 +760,37 @@ def generate_wordcloud(
             fontsize=11, color="#888888",
         )
     fig.tight_layout(pad=0.5)
-
     fig.savefig(output_path, dpi=WORDCLOUD_DPI, bbox_inches="tight")
-    plt.close(fig)
     return str(output_path)
 
 
+def _merge_buckets(game_buckets: dict[str, dict[str, Counter]]) -> dict[str, Counter]:
+    """Merge per-game sentiment buckets into a single set of sentiment counters."""
+    merged: dict[str, Counter] = {s: Counter() for s in SENTIMENT_ORDER}
+    for buckets in game_buckets.values():
+        for sentiment, counter in buckets.items():
+            if sentiment in merged:
+                merged[sentiment].update(counter)
+    return merged
+
+
+def _filter_counter(counter: Counter, extra_stopwords: set[str]) -> Counter:
+    """Return a new Counter with extra_stopwords keys removed."""
+    return Counter({w: c for w, c in counter.items() if w not in extra_stopwords})
+
+
+def _name_tokens(name: str) -> set[str]:
+    """Tokenise a game/genre name into lowercase words usable as stopwords."""
+    tokens = re.sub(r"[^a-z\s]", " ", name.lower()).split()
+    return {t for t in tokens if len(t) >= 3}
+
+
 def run_wordclouds(
-    reviews: list[dict],
+    game_review_counts: dict[str, int],
+    game_buckets: dict[str, dict[str, Counter]],
     genres: list[str] | None = None,
     game_names: list[str] | None = None,
+    user_stopwords: set[str] | None = None,
 ) -> Path:
     """Generate word clouds into a timestamped run directory. Returns the run dir path."""
     from datetime import datetime, timezone
@@ -490,9 +798,17 @@ def run_wordclouds(
     run_dir = OUTPUT_DIR / timestamp
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # Build subtitle shown on every image
     genres = genres or []
-    game_names = game_names or sorted({r.get("game_name", "") for r in reviews if r.get("game_name")})
+    game_names = game_names or sorted(game_review_counts.keys())
+    total_reviews = sum(game_review_counts.values())
+
+    # Build extra stopwords from genre tags, game names, and user-supplied terms.
+    extra_stopwords: set[str] = set(user_stopwords) if user_stopwords else set()
+    for tag in genres:
+        extra_stopwords |= _name_tokens(tag)
+    for name in game_names:
+        extra_stopwords |= _name_tokens(name)
+
     subtitle = ""
     if genres:
         subtitle = f"Genres: {', '.join(genres)}"
@@ -502,84 +818,88 @@ def run_wordclouds(
             games_str = ", ".join(shown) + (f"  +{more} more" if more else "")
             subtitle += f"   |   Games: {games_str}"
 
-    buckets: dict[str, list[dict]] = {s: [] for s in SENTIMENT_ORDER}
-    for review in reviews:
-        sentiment = review.get("sentiment", "")
-        if sentiment in buckets:
-            buckets[sentiment].append(review)
-
+    raw_buckets = _merge_buckets(game_buckets)
+    buckets = {s: _filter_counter(c, extra_stopwords) for s, c in raw_buckets.items()}
     output_paths: dict[str, str | None] = {}
 
     print("\nGenerating word clouds...")
 
-    all_counts = build_word_counts(reviews)
-    print(f"  All sentiments: {len(reviews)} reviews, {len(all_counts)} unique tokens")
-    output_paths["all"] = generate_wordcloud(
-        all_counts,
-        "All Reviews",
-        len(reviews),
-        run_dir / "wordcloud_all.png",
-        ALL_SENTIMENT_COLORMAP,
-        subtitle=subtitle,
-    )
+    all_counts: Counter = Counter()
+    for counter in buckets.values():
+        all_counts.update(counter)
 
     word_counts: dict[str, Counter] = {}
+    sentiment_review_counts: dict[str, int] = {s: 0 for s in SENTIMENT_ORDER}
+
+    # Approximate per-sentiment review count from token density
+    total_tokens_per_sentiment = {s: sum(buckets[s].values()) for s in SENTIMENT_ORDER}
+    total_tokens_all = sum(total_tokens_per_sentiment.values()) or 1
     for sentiment in SENTIMENT_ORDER:
-        group = buckets[sentiment]
-        if not group:
+        frac = total_tokens_per_sentiment[sentiment] / total_tokens_all
+        sentiment_review_counts[sentiment] = round(total_reviews * frac)
+
+    for sentiment in SENTIMENT_ORDER:
+        word_counts[sentiment] = buckets[sentiment]
+
+    # Build all generation tasks: ("all", ...) + one per sentiment
+    tasks: list[tuple[str, Counter, str, int, Path, str]] = [
+        ("all", all_counts, "All Reviews", total_reviews, run_dir / "wordcloud_all.png", ALL_SENTIMENT_COLORMAP),
+    ]
+    for sentiment in SENTIMENT_ORDER:
+        counts = buckets[sentiment]
+        if not counts:
             output_paths[sentiment] = None
-            word_counts[sentiment] = Counter()
             continue
+        review_count = sentiment_review_counts[sentiment]
+        print(f"  {sentiment}: ~{review_count} reviews, {len(counts)} unique tokens")
+        tasks.append((
+            sentiment, counts, SENTIMENT_DISPLAY[sentiment], review_count,
+            run_dir / f"wordcloud_{sentiment}.png", SENTIMENT_COLORMAP[sentiment],
+        ))
 
-        counts = build_word_counts(group)
-        word_counts[sentiment] = counts
+    print(f"  All sentiments: {total_reviews} reviews, {len(all_counts)} unique tokens")
 
-        display = SENTIMENT_DISPLAY[sentiment]
-        print(f"  {sentiment}: {len(group)} reviews, {len(counts)} unique tokens")
+    def _generate_task(args: tuple) -> tuple[str, str | None]:
+        key, counts, title, review_count, path, colormap = args
+        return key, generate_wordcloud(counts, title, review_count, path, colormap, subtitle=subtitle)
 
-        output_paths[sentiment] = generate_wordcloud(
-            counts,
-            display,
-            len(group),
-            run_dir / f"wordcloud_{sentiment}.png",
-            SENTIMENT_COLORMAP[sentiment],
-            subtitle=subtitle,
-        )
+    with ThreadPoolExecutor(max_workers=WORDCLOUD_THREADS) as pool:
+        for key, result in pool.map(_generate_task, tasks):
+            output_paths[key] = result
 
-    # Save run metadata
     meta = {
         "timestamp": timestamp,
         "genres": genres,
         "game_names": game_names,
-        "review_count": len(reviews),
+        "review_count": total_reviews,
+        "game_review_counts": game_review_counts,
     }
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    _print_summary(buckets, word_counts, output_paths)
+    _print_summary(buckets, word_counts, sentiment_review_counts, total_reviews, output_paths)
     return run_dir
 
 
 def _print_summary(
-    buckets: dict[str, list[dict]],
+    buckets: dict[str, Counter],
     word_counts: dict[str, Counter],
+    sentiment_review_counts: dict[str, int],
+    total_reviews: int,
     output_paths: dict[str, str | None],
 ) -> None:
-    total = sum(len(v) for v in buckets.values())
-
     print(f"\n{'Sentiment':<30} {'Reviews':>8}  {'%':>6}  Top 10 Words")
     print("-" * 90)
 
     for sentiment in SENTIMENT_ORDER:
-        reviews = buckets.get(sentiment, [])
         counts = word_counts.get(sentiment, Counter())
-        n = len(reviews)
-        pct = f"{n / total * 100:.1f}%" if total > 0 else "—"
+        n = sentiment_review_counts.get(sentiment, 0)
+        pct = f"{n / total_reviews * 100:.1f}%" if total_reviews > 0 else "—"
         top_words = ", ".join(w for w, _ in counts.most_common(10)) or "—"
         status = "" if output_paths.get(sentiment) else "  [skipped]"
         print(f"  {SENTIMENT_DISPLAY[sentiment]:<28} {n:>8}  {pct:>6}  {top_words}{status}")
 
     print("-" * 90)
-    print(f"  {'Total':<28} {total:>8}")
+    print(f"  {'Total':<28} {total_reviews:>8}")
 
     print("\nOutput files:")
     all_path = output_paths.get("all")
@@ -597,10 +917,7 @@ def _print_summary(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=(
-            "Steam review pipeline: scrape → normalize → word clouds. "
-            "Scraping is skipped when cached raw data is less than 1 day old."
-        )
+        description="Steam review pipeline: scrape → normalize → word clouds."
     )
     parser.add_argument(
         "--genres",
@@ -616,15 +933,10 @@ def parse_args() -> argparse.Namespace:
         help="Max games to scrape across all genres (default: 10)",
     )
     parser.add_argument(
-        "--reviews-per-game",
+        "--min-reviews",
         type=int,
-        default=200,
-        help="Max reviews to fetch per game (default: 200)",
-    )
-    parser.add_argument(
-        "--force-scrape",
-        action="store_true",
-        help="Re-scrape even if cached raw data is fresh",
+        default=0,
+        help="Exclude games with fewer total reviews than this (default: 0)",
     )
     return parser.parse_args()
 
@@ -636,25 +948,13 @@ async def main() -> None:
         print("[error] Maximum 5 genres allowed.", file=sys.stderr)
         sys.exit(1)
 
-    # --- Scrape + normalize ---
-    if not args.force_scrape and raw_data_is_fresh():
-        age_hours = (time.time() - RAW_PATH.stat().st_mtime) / 3600
-        print(f"Using cached raw data ({age_hours:.1f}h old): {RAW_PATH}")
-        raw = json.loads(RAW_PATH.read_text(encoding="utf-8"))
-    else:
-        reason = "--force-scrape" if args.force_scrape else "no fresh cache found"
-        print(f"Scraping ({reason})...")
-        raw = await run_scraper(
-            genres=args.genres,
-            max_games=args.max_games,
-            reviews_per_game=args.reviews_per_game,
-        )
+    game_review_counts, game_buckets, game_bigrams, game_names = await run_scraper(
+        genres=args.genres,
+        max_games=args.max_games,
+        min_reviews=args.min_reviews,
+    )
 
-    print("\nNormalizing...")
-    reviews = run_normalizer(raw)
-
-    # --- Word clouds ---
-    run_wordclouds(reviews)
+    run_wordclouds(game_review_counts, game_buckets, genres=args.genres, game_names=game_names)
 
 
 if __name__ == "__main__":
