@@ -18,7 +18,6 @@ import matplotlib
 matplotlib.use("Agg")  # non-interactive backend — required before any other matplotlib import
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from wordcloud import WordCloud
 
 # ---------------------------------------------------------------------------
 # Shared constants
@@ -700,69 +699,179 @@ SENTIMENT_DISPLAY: dict[str, str] = {
     "overwhelmingly_negative": "Overwhelmingly Negative",
 }
 
-SENTIMENT_COLORMAP: dict[str, str] = {
-    "overwhelmingly_positive": "YlGn",
-    "very_positive": "Greens",
-    "mostly_positive": "BuGn",
-    "mixed": "Oranges",
-    "mostly_negative": "OrRd",
-    "very_negative": "Reds",
-    "overwhelmingly_negative": "RdPu",
-}
+PANEL_WIDTH = 1600
+PANEL_HEIGHT = 900
+PANEL_DPI = 150
 
-MIN_UNIQUE_TOKENS = 10
-WORDCLOUD_WIDTH = 1600
-WORDCLOUD_HEIGHT = 900
-WORDCLOUD_DPI = 150
-WORDCLOUD_MAX_WORDS = 200
-ALL_SENTIMENT_COLORMAP = "Blues"
+# Sentiment bucket groupings for the 3 consolidated panels
+_POSITIVE_SENTIMENTS = {"overwhelmingly_positive", "very_positive", "mostly_positive"}
+_NEGATIVE_SENTIMENTS = {"overwhelmingly_negative", "very_negative", "mostly_negative"}
+_MIXED_SENTIMENTS = {"mixed"}
+
+# Lift threshold below which a term is considered contested/mixed
+MIXED_LIFT_THRESHOLD = 0.3
 
 
-def generate_wordcloud(
-    word_counts: Counter,
+def _lift_color(lift: float, alpha: float = 1.0) -> tuple:
+    """Map a lift value to an RGBA color: green (positive) → gray (neutral) → red (negative)."""
+    import colorsys
+    t = max(-1.0, min(1.0, lift / 1.5))   # clamp to [-1, 1], 1.5 = ~soft saturation point
+    if t >= 0:
+        # green: hue=0.33, saturation scales with t
+        r, g, b = colorsys.hsv_to_rgb(0.33, t * 0.85 + 0.15, 0.75)
+    else:
+        # red: hue=0.0
+        r, g, b = colorsys.hsv_to_rgb(0.0, (-t) * 0.85 + 0.15, 0.80)
+    return (r, g, b, alpha)
+
+
+def _draw_bar_section(
+    ax,
+    scores,
+    max_count: int,
     title: str,
-    review_count: int,
-    output_path: Path,
-    colormap: str,
-    subtitle: str = "",
-) -> str | None:
-    if len(word_counts) < MIN_UNIQUE_TOKENS:
-        print(f"  [skip] {title}: only {len(word_counts)} unique tokens (min {MIN_UNIQUE_TOKENS})")
-        return None
+    top_n: int = 18,
+    color_by_lift: bool = True,
+    fixed_color: tuple | None = None,
+) -> None:
+    """Draw a horizontal bar chart section onto *ax*."""
+    items = scores[:top_n]
+    if not items:
+        ax.text(0.5, 0.5, "No data", ha="center", va="center",
+                transform=ax.transAxes, color="#aaaaaa", fontsize=11)
+        ax.axis("off")
+        return
 
-    wc = WordCloud(
-        width=WORDCLOUD_WIDTH,
-        height=WORDCLOUD_HEIGHT,
-        max_words=WORDCLOUD_MAX_WORDS,
-        background_color="white",
-        colormap=colormap,
-        stopwords=set(),
-        prefer_horizontal=0.85,
-        collocations=False,
-    ).generate_from_frequencies(word_counts)
+    labels = [s.term for s in items]
+    values = [s.total_count for s in items]
+    colors = [
+        (_lift_color(s.lift) if color_by_lift else fixed_color or (0.5, 0.5, 0.7, 1.0))
+        for s in items
+    ]
 
-    # Use the OO API (Figure + FigureCanvasAgg) — no pyplot global state,
-    # safe to call from multiple threads simultaneously.
-    fig = Figure(figsize=(WORDCLOUD_WIDTH / 100, WORDCLOUD_HEIGHT / 100), dpi=100)
-    FigureCanvasAgg(fig)
-    ax = fig.add_subplot(111)
-    ax.imshow(wc, interpolation="bilinear")
-    ax.axis("off")
-    ax.set_title(
-        f"{title}  —  {review_count:,} reviews",
-        fontsize=18,
-        fontweight="bold",
-        pad=4 if subtitle else 14,
-    )
-    if subtitle:
+    y = range(len(items) - 1, -1, -1)   # top item at top
+    bars = ax.barh(list(y), values, color=colors, height=0.65, left=0)
+
+    # Labels: italic for bigrams, normal for unigrams
+    for i, (score, yi) in enumerate(zip(items, y)):
+        style = "italic" if score.is_bigram else "normal"
+        weight = "bold" if abs(score.lift) > 1.0 else "normal"
         ax.text(
-            0.5, 1.01, subtitle,
-            transform=ax.transAxes,
-            ha="center", va="bottom",
-            fontsize=11, color="#888888",
+            values[i] + max_count * 0.01, yi,
+            score.term,
+            va="center", fontsize=10, style=style, fontweight=weight,
+            color="#e8e8e8",
         )
-    fig.tight_layout(pad=0.5)
-    fig.savefig(output_path, dpi=WORDCLOUD_DPI, bbox_inches="tight")
+
+    ax.set_xlim(0, max_count * 1.35)
+    ax.set_yticks([])
+    ax.set_xticks([])
+    ax.spines[["top", "right", "left", "bottom"]].set_visible(False)
+    ax.set_title(title, fontsize=12, fontweight="bold", pad=6, loc="left", color="#cccccc")
+
+
+def generate_overview_panel(
+    all_scores,           # list[ElementScore] — full untruncated list
+    total_reviews: int,
+    output_path: Path,
+    subtitle: str = "",
+    top_n: int = 18,
+) -> str:
+    """3-column overview: Positive Signals | Contested | Negative Signals."""
+    from steam_analysis import ElementScore  # local import avoids circular at module level
+
+    # Partition scores into three buckets
+    positive = sorted(
+        [s for s in all_scores if s.lift > MIXED_LIFT_THRESHOLD and s.positive_count >= 5],
+        key=lambda s: s.lift * s.positive_count,
+        reverse=True,
+    )
+    negative = sorted(
+        [s for s in all_scores if s.lift < -MIXED_LIFT_THRESHOLD and s.negative_count >= 5],
+        key=lambda s: abs(s.lift) * s.negative_count,
+        reverse=True,
+    )
+    contested = sorted(
+        [s for s in all_scores if abs(s.lift) <= MIXED_LIFT_THRESHOLD and s.total_count >= 10],
+        key=lambda s: s.total_count,
+        reverse=True,
+    )
+
+    fig = Figure(figsize=(PANEL_WIDTH / 100, PANEL_HEIGHT / 100), dpi=100)
+    FigureCanvasAgg(fig)
+    fig.patch.set_facecolor("#1a1a1a")
+
+    # Header
+    fig.text(0.5, 0.97, f"Overview  —  {total_reviews:,} reviews",
+             ha="center", va="top", fontsize=18, fontweight="bold", color="#f0f0f0")
+    if subtitle:
+        fig.text(0.5, 0.935, subtitle,
+                 ha="center", va="top", fontsize=10, color="#888888")
+
+    top = 0.90
+    axes = fig.subplots(1, 3)
+    fig.subplots_adjust(left=0.02, right=0.98, top=top, bottom=0.04, wspace=0.08)
+
+    # Use per-column max so bars fill each column — global max would shrink minority columns
+    def _col_max(items) -> int:
+        return max((s.total_count for s in items[:top_n]), default=1)
+
+    col_bg = "#242424"
+    for ax in axes:
+        ax.set_facecolor(col_bg)
+        for spine in ax.spines.values():
+            spine.set_edgecolor("#333333")
+
+    _draw_bar_section(axes[0], positive, _col_max(positive),
+                      title="Positive Signals", top_n=top_n)
+    _draw_bar_section(axes[1], contested, _col_max(contested),
+                      title="Contested / Mixed", top_n=top_n,
+                      color_by_lift=False, fixed_color=(0.55, 0.55, 0.60, 0.85))
+    _draw_bar_section(axes[2], negative, _col_max(negative),
+                      title="Negative Signals", top_n=top_n)
+
+    fig.savefig(output_path, dpi=PANEL_DPI, bbox_inches="tight", facecolor=fig.get_facecolor())
+    return str(output_path)
+
+
+def generate_sentiment_panel(
+    label: str,
+    by_frequency: list,    # list[ElementScore] sorted by frequency (Most Mentioned)
+    by_distinctive: list,  # list[ElementScore] sorted by tfidf×|lift| (Most Distinctive)
+    total_reviews: int,
+    output_path: Path,
+    subtitle: str = "",
+    top_n: int = 18,
+) -> str:
+    """2-section panel: Most Mentioned (top) + Most Distinctive (bottom)."""
+    fig = Figure(figsize=(PANEL_WIDTH / 100, PANEL_HEIGHT / 100), dpi=100)
+    FigureCanvasAgg(fig)
+    fig.patch.set_facecolor("#1a1a1a")
+
+    fig.text(0.5, 0.97, f"{label}  —  {total_reviews:,} reviews",
+             ha="center", va="top", fontsize=18, fontweight="bold", color="#f0f0f0")
+    if subtitle:
+        fig.text(0.5, 0.935, subtitle,
+                 ha="center", va="top", fontsize=10, color="#888888")
+
+    axes = fig.subplots(1, 2)
+    fig.subplots_adjust(left=0.02, right=0.98, top=0.88, bottom=0.04, wspace=0.10)
+
+    max_freq = max((s.total_count for s in by_frequency[:top_n]), default=1)
+    max_dist = max((s.total_count for s in by_distinctive[:top_n]), default=1)
+
+    col_bg = "#242424"
+    for ax in axes:
+        ax.set_facecolor(col_bg)
+        for spine in ax.spines.values():
+            spine.set_edgecolor("#333333")
+
+    _draw_bar_section(axes[0], by_frequency, max_freq,
+                      title="Most Mentioned", top_n=top_n)
+    _draw_bar_section(axes[1], by_distinctive, max_dist,
+                      title="Most Distinctive", top_n=top_n)
+
+    fig.savefig(output_path, dpi=PANEL_DPI, bbox_inches="tight", facecolor=fig.get_facecolor())
     return str(output_path)
 
 
@@ -827,11 +936,12 @@ def _name_tokens(name: str) -> set[str]:
 def run_wordclouds(
     game_review_counts: dict[str, int],
     game_buckets: dict[str, dict[str, Counter]],
+    analysis,                              # AnalysisResult — drives panel content
     genres: list[str] | None = None,
     game_names: list[str] | None = None,
     user_stopwords: set[str] | None = None,
 ) -> Path:
-    """Generate word clouds into a timestamped run directory. Returns the run dir path."""
+    """Generate insight panels into a timestamped run directory. Returns the run dir path."""
     from datetime import datetime, timezone
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     run_dir = OUTPUT_DIR / timestamp
@@ -840,13 +950,6 @@ def run_wordclouds(
     genres = genres or []
     game_names = game_names or sorted(game_review_counts.keys())
     total_reviews = sum(game_review_counts.values())
-
-    # Build extra stopwords from genre tags, game names, and user-supplied terms.
-    extra_stopwords: set[str] = set(user_stopwords) if user_stopwords else set()
-    for tag in genres:
-        extra_stopwords |= _name_tokens(tag)
-    for name in game_names:
-        extra_stopwords |= _name_tokens(name)
 
     subtitle = ""
     if genres:
@@ -857,58 +960,103 @@ def run_wordclouds(
             games_str = ", ".join(shown) + (f"  +{more} more" if more else "")
             subtitle += f"   |   Games: {games_str}"
 
+    # Merge raw buckets → 3 consolidated poles for sentiment panels
     raw_buckets = _merge_buckets(game_buckets)
-    # Expand user-supplied stopwords to cover inflectional variants (loved, loving, etc.)
     if user_stopwords:
+        extra_sw: set[str] = set(user_stopwords)
+        for tag in genres:
+            extra_sw |= _name_tokens(tag)
+        for name in game_names:
+            extra_sw |= _name_tokens(name)
         vocab = {w for c in raw_buckets.values() for w in c}
-        extra_stopwords = _expand_with_stems(extra_stopwords, vocab)
-    buckets = {s: _filter_counter(c, extra_stopwords) for s, c in raw_buckets.items()}
-    output_paths: dict[str, str | None] = {}
+        extra_sw = _expand_with_stems(extra_sw, vocab)
+        buckets = {s: _filter_counter(c, extra_sw) for s, c in raw_buckets.items()}
+    else:
+        buckets = raw_buckets
 
-    print("\nGenerating word clouds...")
+    # Approximate per-pole review counts from token density
+    total_tokens = sum(sum(c.values()) for c in buckets.values()) or 1
 
-    all_counts: Counter = Counter()
-    for counter in buckets.values():
-        all_counts.update(counter)
+    def _pole_reviews(sentiments: set[str]) -> int:
+        tokens = sum(sum(buckets[s].values()) for s in sentiments if s in buckets)
+        return round(total_reviews * tokens / total_tokens)
 
-    word_counts: dict[str, Counter] = {}
-    sentiment_review_counts: dict[str, int] = {s: 0 for s in SENTIMENT_ORDER}
+    pos_reviews = _pole_reviews(_POSITIVE_SENTIMENTS)
+    mixed_reviews = _pole_reviews(_MIXED_SENTIMENTS)
+    neg_reviews = _pole_reviews(_NEGATIVE_SENTIMENTS)
 
-    # Approximate per-sentiment review count from token density
-    total_tokens_per_sentiment = {s: sum(buckets[s].values()) for s in SENTIMENT_ORDER}
-    total_tokens_all = sum(total_tokens_per_sentiment.values()) or 1
-    for sentiment in SENTIMENT_ORDER:
-        frac = total_tokens_per_sentiment[sentiment] / total_tokens_all
-        sentiment_review_counts[sentiment] = round(total_reviews * frac)
+    # Merge counters per pole (unigrams only; bigrams come from analysis.all_scores)
+    def _pole_counter(sentiments: set[str]) -> Counter:
+        c: Counter = Counter()
+        for s in sentiments:
+            c.update(buckets.get(s, Counter()))
+        return c
 
-    for sentiment in SENTIMENT_ORDER:
-        word_counts[sentiment] = buckets[sentiment]
+    # Build per-pole ElementScore lists from all_scores for the sentiment panels
+    scores = analysis.all_scores
 
-    # Build all generation tasks: ("all", ...) + one per sentiment
-    tasks: list[tuple[str, Counter, str, int, Path, str]] = [
-        ("all", all_counts, "All Reviews", total_reviews, run_dir / "wordcloud_all.png", ALL_SENTIMENT_COLORMAP),
+    def _pole_scores_by_freq(sentiments: set[str], pos_pole: bool) -> list:
+        """Top scores for a pole, sorted by the dominant-pole count (frequency)."""
+        if pos_pole:
+            eligible = [s for s in scores if s.lift > 0 and s.positive_count >= 5]
+            return sorted(eligible, key=lambda s: s.positive_count, reverse=True)
+        else:
+            eligible = [s for s in scores if s.lift < 0 and s.negative_count >= 5]
+            return sorted(eligible, key=lambda s: s.negative_count, reverse=True)
+
+    def _pole_scores_by_distinctive(pos_pole: bool) -> list:
+        if pos_pole:
+            eligible = [s for s in scores if s.lift > 0 and s.positive_count >= 5]
+            return sorted(eligible, key=lambda s: s.tfidf * s.lift, reverse=True)
+        else:
+            eligible = [s for s in scores if s.lift < 0 and s.negative_count >= 5]
+            return sorted(eligible, key=lambda s: s.tfidf * abs(s.lift), reverse=True)
+
+    def _mixed_scores_by_freq() -> list:
+        eligible = [s for s in scores if abs(s.lift) <= MIXED_LIFT_THRESHOLD and s.total_count >= 10]
+        return sorted(eligible, key=lambda s: s.total_count, reverse=True)
+
+    def _mixed_scores_by_distinctive() -> list:
+        eligible = [s for s in scores if abs(s.lift) <= MIXED_LIFT_THRESHOLD and s.total_count >= 10]
+        return sorted(eligible, key=lambda s: s.tfidf, reverse=True)
+
+    print("\nGenerating insight panels...")
+
+    tasks = [
+        ("overview", lambda: generate_overview_panel(
+            scores, total_reviews, run_dir / "panel_overview.png", subtitle=subtitle,
+        )),
+        ("positive", lambda: generate_sentiment_panel(
+            "Positive Reviews",
+            _pole_scores_by_freq(_POSITIVE_SENTIMENTS, pos_pole=True),
+            _pole_scores_by_distinctive(pos_pole=True),
+            pos_reviews, run_dir / "panel_positive.png", subtitle=subtitle,
+        )),
+        ("mixed", lambda: generate_sentiment_panel(
+            "Mixed Reviews",
+            _mixed_scores_by_freq(),
+            _mixed_scores_by_distinctive(),
+            mixed_reviews, run_dir / "panel_mixed.png", subtitle=subtitle,
+        )),
+        ("negative", lambda: generate_sentiment_panel(
+            "Negative Reviews",
+            _pole_scores_by_freq(_NEGATIVE_SENTIMENTS, pos_pole=False),
+            _pole_scores_by_distinctive(pos_pole=False),
+            neg_reviews, run_dir / "panel_negative.png", subtitle=subtitle,
+        )),
     ]
-    for sentiment in SENTIMENT_ORDER:
-        counts = buckets[sentiment]
-        if not counts:
-            output_paths[sentiment] = None
-            continue
-        review_count = sentiment_review_counts[sentiment]
-        print(f"  {sentiment}: ~{review_count} reviews, {len(counts)} unique tokens")
-        tasks.append((
-            sentiment, counts, SENTIMENT_DISPLAY[sentiment], review_count,
-            run_dir / f"wordcloud_{sentiment}.png", SENTIMENT_COLORMAP[sentiment],
-        ))
 
-    print(f"  All sentiments: {total_reviews} reviews, {len(all_counts)} unique tokens")
-
-    def _generate_task(args: tuple) -> tuple[str, str | None]:
-        key, counts, title, review_count, path, colormap = args
-        return key, generate_wordcloud(counts, title, review_count, path, colormap, subtitle=subtitle)
+    def _run_task(item: tuple) -> tuple[str, str]:
+        key, fn = item
+        return key, fn()
 
     with ThreadPoolExecutor(max_workers=WORDCLOUD_THREADS) as pool:
-        for key, result in pool.map(_generate_task, tasks):
-            output_paths[key] = result
+        results = dict(pool.map(_run_task, tasks))
+
+    print(f"  overview: {total_reviews:,} reviews, {len(scores)} scored terms")
+    print(f"  positive: ~{pos_reviews:,} reviews")
+    print(f"  mixed:    ~{mixed_reviews:,} reviews")
+    print(f"  negative: ~{neg_reviews:,} reviews")
 
     meta = {
         "timestamp": timestamp,
@@ -919,39 +1067,11 @@ def run_wordclouds(
     }
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    _print_summary(buckets, word_counts, sentiment_review_counts, total_reviews, output_paths)
-    return run_dir
-
-
-def _print_summary(
-    buckets: dict[str, Counter],
-    word_counts: dict[str, Counter],
-    sentiment_review_counts: dict[str, int],
-    total_reviews: int,
-    output_paths: dict[str, str | None],
-) -> None:
-    print(f"\n{'Sentiment':<30} {'Reviews':>8}  {'%':>6}  Top 10 Words")
-    print("-" * 90)
-
-    for sentiment in SENTIMENT_ORDER:
-        counts = word_counts.get(sentiment, Counter())
-        n = sentiment_review_counts.get(sentiment, 0)
-        pct = f"{n / total_reviews * 100:.1f}%" if total_reviews > 0 else "—"
-        top_words = ", ".join(w for w, _ in counts.most_common(10)) or "—"
-        status = "" if output_paths.get(sentiment) else "  [skipped]"
-        print(f"  {SENTIMENT_DISPLAY[sentiment]:<28} {n:>8}  {pct:>6}  {top_words}{status}")
-
-    print("-" * 90)
-    print(f"  {'Total':<28} {total_reviews:>8}")
-
     print("\nOutput files:")
-    all_path = output_paths.get("all")
-    if all_path:
-        print(f"  {all_path}  [all sentiments]")
-    for sentiment in SENTIMENT_ORDER:
-        path = output_paths.get(sentiment)
-        if path:
-            print(f"  {path}")
+    for key, path in results.items():
+        print(f"  [{key}] {path}")
+
+    return run_dir
 
 
 # ---------------------------------------------------------------------------

@@ -15,13 +15,11 @@ from steam_genres import fetch_genres, fetch_tags  # only used when cache is mis
 from steam_pipeline import (
     DATA_DIR,
     OUTPUT_DIR,
-    SENTIMENT_DISPLAY,
-    SENTIMENT_ORDER,
     run_fetch_games,
     run_fetch_reviews,
     run_wordclouds,
 )
-from steam_analysis import AnalysisResult, run_analysis, format_analysis_text
+from steam_analysis import run_analysis
 
 # ---------------------------------------------------------------------------
 # App appearance
@@ -61,15 +59,12 @@ def load_genres_and_tags() -> list[str]:
 
 
 def load_run_paths(run_dir: Path) -> dict[str, Path]:
-    """Return {key: path} for all word cloud PNGs in a run directory."""
+    """Return {key: path} for all insight panel PNGs in a run directory."""
     paths: dict[str, Path] = {}
-    all_path = run_dir / "wordcloud_all.png"
-    if all_path.exists():
-        paths["all"] = all_path
-    for sentiment in SENTIMENT_ORDER:
-        p = run_dir / f"wordcloud_{sentiment}.png"
+    for key in ("overview", "positive", "mixed", "negative"):
+        p = run_dir / f"panel_{key}.png"
         if p.exists():
-            paths[sentiment] = p
+            paths[key] = p
     return paths
 
 
@@ -123,7 +118,6 @@ class App(ctk.CTk):
         self._game_count_label: ctk.CTkLabel | None = None
         self._wc_image_cache: dict[str, ctk.CTkImage] = {}
         self._current_run_dir: Path | None = None
-        self._analysis_result: AnalysisResult | None = None
 
         # Progress state — written by worker thread, read by 1s poll on UI thread.
         # int assignment is GIL-atomic in CPython; no lock needed.
@@ -391,13 +385,6 @@ class App(ctk.CTk):
             text_color="gray",
         )
         self._wc_label.grid(row=0, column=0, sticky="nsew")
-
-        # Analysis panel — hidden until analysis tab is active
-        self._analysis_panel = ctk.CTkScrollableFrame(
-            self._wc_container, fg_color="transparent",
-        )
-        self._analysis_panel.grid_columnconfigure(0, weight=1)
-        # Not gridded yet; shown via _show_analysis()
 
         # Spacer frame (absorbs remaining vertical space)
         ctk.CTkFrame(wc_col, fg_color="transparent").grid(row=2, column=0, sticky="nsew")
@@ -935,19 +922,18 @@ class App(ctk.CTk):
             f"Analysis: {len(analysis.liked)} liked, {len(analysis.disliked)} disliked elements found."
         )
 
-        status("Generating word clouds…")
-        run_dir = run_wordclouds(game_review_counts, game_buckets, genres=genres, game_names=game_names, user_stopwords=exclude_terms)
+        status("Generating insight panels…")
+        run_dir = run_wordclouds(game_review_counts, game_buckets, analysis, genres=genres, game_names=game_names, user_stopwords=exclude_terms)
         self._current_run_dir = run_dir
 
         timestamp = run_dir.name
-        self.after(0, self._on_generate_done, game_review_counts, genres, timestamp, analysis)
+        self.after(0, self._on_generate_done, game_review_counts, genres, timestamp)
 
     def _on_generate_done(
         self,
         game_review_counts: dict[str, int],
         genres: list[str],
         timestamp: str,
-        analysis: AnalysisResult,
     ) -> None:
         self._pipeline_running = False
         self._nav_prog_games.stop()
@@ -960,8 +946,6 @@ class App(ctk.CTk):
         self._set_step_buttons_state("normal")
         self._set_status("Complete.")
 
-        self._analysis_result = analysis
-        self._populate_analysis_panel(analysis)
         self._populate_details_panel(game_review_counts, genres, timestamp)
 
         if self._current_run_dir:
@@ -969,8 +953,7 @@ class App(ctk.CTk):
             paths = load_run_paths(self._current_run_dir)
             self._rebuild_tabs(list(paths.keys()))
             if paths:
-                first = "all" if "all" in paths else next(iter(paths))
-                self._show_tab(first, paths)
+                self._show_tab(next(iter(paths)), paths)
 
     # ------------------------------------------------------------------
     # Shared step helpers
@@ -1013,21 +996,16 @@ class App(ctk.CTk):
             return
 
         _TAB_LABELS = {
-            "all": "All",
-            "overwhelmingly_positive": "Overwhelm +",
-            "very_positive": "Very +",
-            "mostly_positive": "Mostly +",
-            "mixed": "Mixed",
-            "mostly_negative": "Mostly -",
-            "very_negative": "Very -",
-            "overwhelmingly_negative": "Overwhelm -",
-            "analysis": "Analysis",
+            "overview":  "Overview",
+            "positive":  "Positive",
+            "mixed":     "Mixed",
+            "negative":  "Negative",
         }
-        tab_defs = [("all", _TAB_LABELS["all"])] + [
-            (s, _TAB_LABELS.get(s, SENTIMENT_DISPLAY[s])) for s in SENTIMENT_ORDER if s in available_keys
+        tab_defs = [
+            (key, _TAB_LABELS[key])
+            for key in ("overview", "positive", "mixed", "negative")
+            if key in available_keys
         ]
-        if self._analysis_result is not None:
-            tab_defs.append(("analysis", _TAB_LABELS["analysis"]))
 
         for col, (key, label) in enumerate(tab_defs):
             btn = ctk.CTkButton(
@@ -1047,12 +1025,7 @@ class App(ctk.CTk):
         for k, btn in self._tab_buttons.items():
             btn.configure(fg_color=("gray75", "gray30") if k == key else "transparent")
 
-        if key == "analysis":
-            self._wc_label.grid_remove()
-            self._analysis_panel.grid(row=0, column=0, sticky="nsew")
-        else:
-            self._analysis_panel.grid_remove()
-            self._show_wordcloud(key, paths)
+        self._show_wordcloud(key, paths)
 
     def _show_wordcloud(self, key: str, paths: dict[str, Path] | None = None) -> None:
         self._wc_label.grid(row=0, column=0, sticky="nsew")
@@ -1086,65 +1059,8 @@ class App(ctk.CTk):
         if not self._current_run_dir or not self._current_wc_key:
             return
         key = self._current_wc_key
-        if key == "analysis":
-            return
         self._wc_image_cache.pop(key, None)
         self._show_wordcloud(key)
-
-    # ------------------------------------------------------------------
-    # Analysis panel
-    # ------------------------------------------------------------------
-
-    def _populate_analysis_panel(self, result: AnalysisResult) -> None:
-        """Rebuild the scrollable analysis panel with liked/disliked element tables."""
-        for w in self._analysis_panel.winfo_children():
-            w.destroy()
-
-        def section(title: str, items, lift_label: str) -> None:
-            ctk.CTkLabel(
-                self._analysis_panel, text=title,
-                font=ctk.CTkFont(size=12, weight="bold"),
-                anchor="w",
-            ).pack(fill="x", padx=12, pady=(14, 2))
-            ctk.CTkFrame(
-                self._analysis_panel, height=1, fg_color=("gray75", "gray35")
-            ).pack(fill="x", padx=12, pady=(0, 6))
-
-            for score in items:
-                row = ctk.CTkFrame(self._analysis_panel, fg_color="transparent")
-                row.pack(fill="x", padx=12, pady=1)
-                row.grid_columnconfigure(0, weight=1)
-
-                term_color = ("gray10", "gray90")
-                ctk.CTkLabel(
-                    row, text=score.term,
-                    font=ctk.CTkFont(size=12, weight="bold" if score.is_bigram else "normal"),
-                    text_color=term_color, anchor="w",
-                ).grid(row=0, column=0, sticky="w")
-
-                ctk.CTkLabel(
-                    row,
-                    text=f"+{score.positive_count:,}  −{score.negative_count:,}  {lift_label} {score.lift:+.2f}",
-                    font=ctk.CTkFont(size=11),
-                    text_color="gray", anchor="e",
-                ).grid(row=0, column=1, sticky="e", padx=(8, 0))
-
-        section(
-            "What players LIKE  (positive-dominant)",
-            result.liked, "lift",
-        )
-        section(
-            "What players DISLIKE  (negative-dominant)",
-            result.disliked, "lift",
-        )
-        section(
-            "Most DISTINCTIVE positive elements",
-            result.distinctive_positive, "lift",
-        )
-        section(
-            "Most DISTINCTIVE negative elements",
-            result.distinctive_negative, "lift",
-        )
 
     # ------------------------------------------------------------------
     # Logging
