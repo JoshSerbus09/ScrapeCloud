@@ -53,6 +53,43 @@ class ElementScore:
     is_bigram: bool
 
 
+# ---------------------------------------------------------------------------
+# Concept lexicon — groups related terms into named game feature categories
+# ---------------------------------------------------------------------------
+
+CONCEPT_LEXICON: dict[str, list[str]] = {
+    "Performance":   ["fps", "framerate", "lag", "stutter", "stuttering",
+                      "performance", "optimization", "crash", "crashes", "loading"],
+    "Graphics":      ["graphics", "visuals", "resolution", "textures",
+                      "lighting", "shadows", "artstyle"],
+    "Story":         ["story", "narrative", "plot", "lore", "writing",
+                      "cutscenes", "dialogue", "character", "characters"],
+    "Combat":        ["combat", "fight", "fighting", "boss", "bosses",
+                      "enemies", "mechanics", "controls", "gameplay"],
+    "Multiplayer":   ["multiplayer", "coop", "online", "pvp", "matchmaking",
+                      "lobby", "servers", "community"],
+    "Monetization":  ["dlc", "microtransactions", "mtx", "paywall",
+                      "monetization", "shop", "currency", "grind", "grinding"],
+    "Audio":         ["music", "soundtrack", "audio", "sound", "voice", "voiceovers"],
+    "Content/Value": ["content", "hours", "replayability", "endgame",
+                      "difficulty", "modes", "campaign", "price", "value"],
+    "Exploration":   ["exploration", "map", "dungeon", "biome", "world"],
+    "Progression":   ["progression", "leveling", "crafting", "loot",
+                      "drops", "farming", "skill", "tree"],
+}
+
+
+@dataclass
+class ConceptScore:
+    name: str
+    positive_count: int
+    negative_count: int
+    total_count: int
+    sentiment_ratio: float   # positive_count / total_count, 0..1
+    lift: float              # same smoothed log-ratio as ElementScore
+    terms_found: list[str]   # which lexicon terms had any signal
+
+
 @dataclass
 class AnalysisResult:
     """Structured output of run_analysis()."""
@@ -64,6 +101,7 @@ class AnalysisResult:
     # Per-sentiment token totals for display
     sentiment_totals: dict[str, int]   # {sentiment: total_token_count}
     total_reviews: int
+    concepts: list[ConceptScore] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +149,35 @@ def _smooth_log_ratio(pos_freq: float, neg_freq: float, alpha: float = 0.5) -> f
     return math.log((pos_freq + alpha) / (neg_freq + alpha))
 
 
+def _score_concepts(
+    corpus_pos: Counter,
+    corpus_neg: Counter,
+    pos_total: int,
+    neg_total: int,
+) -> list[ConceptScore]:
+    """Aggregate concept-level sentiment from merged corpus counters."""
+    results: list[ConceptScore] = []
+    for concept_name, terms in CONCEPT_LEXICON.items():
+        pos_count = sum(corpus_pos.get(t, 0) for t in terms)
+        neg_count = sum(corpus_neg.get(t, 0) for t in terms)
+        total = pos_count + neg_count
+        if total < 5:
+            continue
+        terms_found = [t for t in terms if corpus_pos.get(t, 0) + corpus_neg.get(t, 0) > 0]
+        lift = _smooth_log_ratio(pos_count / pos_total, neg_count / neg_total)
+        ratio = pos_count / total
+        results.append(ConceptScore(
+            name=concept_name,
+            positive_count=pos_count,
+            negative_count=neg_count,
+            total_count=total,
+            sentiment_ratio=ratio,
+            lift=lift,
+            terms_found=terms_found,
+        ))
+    return sorted(results, key=lambda c: abs(c.lift), reverse=True)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -141,7 +208,11 @@ def run_analysis(
         for term, count in df.items()
     }
 
-    # Aggregate across all games
+    # Aggregate across all games, weighted by each game's approval ratio.
+    # A game with 90% positive reviews amplifies its positive signal (weight=0.9)
+    # and dampens its negative signal (weight=0.1) relative to a 50/50 game.
+    # Weights are applied as fractional multipliers before summing, so the
+    # relative frequencies within a game are preserved — only cross-game influence changes.
     corpus_pos: Counter = Counter()
     corpus_neg: Counter = Counter()
     for game in game_buckets:
@@ -149,8 +220,20 @@ def run_analysis(
             game_buckets[game],
             game_bigrams.get(game, {}),
         )
-        corpus_pos.update(p)
-        corpus_neg.update(n)
+        # Derive approval ratio from token counts in positive vs negative buckets
+        pos_tokens = sum(p.values())
+        neg_tokens = sum(n.values())
+        total_tokens = pos_tokens + neg_tokens
+        if total_tokens > 0:
+            approval = pos_tokens / total_tokens
+        else:
+            approval = 0.5
+        # Scale: positive pole by approval, negative pole by (1 - approval)
+        # Multiply by 2 so a perfectly balanced game (approval=0.5) applies weight=1.0
+        pos_weight = approval * 2
+        neg_weight = (1.0 - approval) * 2
+        corpus_pos.update({term: round(count * pos_weight) for term, count in p.items()})
+        corpus_neg.update({term: round(count * neg_weight) for term, count in n.items()})
 
     pos_total = sum(corpus_pos.values()) or 1
     neg_total = sum(corpus_neg.values()) or 1
@@ -226,6 +309,8 @@ def run_analysis(
         for s, c in buckets.items():
             sentiment_totals[s] = sentiment_totals.get(s, 0) + sum(c.values())
 
+    concepts = _score_concepts(corpus_pos, corpus_neg, pos_total, neg_total)
+
     return AnalysisResult(
         liked=liked,
         disliked=disliked,
@@ -234,6 +319,7 @@ def run_analysis(
         all_scores=scores,
         sentiment_totals=sentiment_totals,
         total_reviews=total_reviews,
+        concepts=concepts,
     )
 
 
@@ -260,5 +346,14 @@ def format_analysis_text(result: AnalysisResult, genres: list[str]) -> str:
     _fmt_list(result.disliked, "What players DISLIKE (negative-dominant elements)")
     _fmt_list(result.distinctive_positive, "Most DISTINCTIVE positive elements")
     _fmt_list(result.distinctive_negative, "Most DISTINCTIVE negative elements")
+
+    lines.append("--- Concept Scores (by polarity strength) ---")
+    for c in result.concepts:
+        direction = "POSITIVE" if c.lift > 0 else "NEGATIVE"
+        lines.append(
+            f"  {c.name:<16}  +{c.positive_count:>6} / -{c.negative_count:<6}  "
+            f"sentiment={c.sentiment_ratio:.0%}  lift={c.lift:+.2f}  [{direction}]"
+        )
+    lines.append("")
 
     return "\n".join(lines)

@@ -1,5 +1,7 @@
 aiohappyeyeballs==2.6.1
-customtkinter>=5.2.0
+fastapi>=0.115
+uvicorn[standard]>=0.30
+websockets>=12.0
 aiohttp==3.13.3
 aiosignal==1.4.0
 attrs==25.4.0

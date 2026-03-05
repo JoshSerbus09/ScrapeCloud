@@ -276,14 +276,43 @@ STOPWORDS: set[str] = {
     "nothing", "something", "anything", "everything",
     # Steam / review meta
     "game", "games", "play", "played", "playing", "player", "players",
-    "steam", "review", "reviews", "hours", "hour", "time", "fun",
-    "good", "bad", "really", "like", "better", "worth", "price",
+    "steam", "review", "reviews", "time", "fun",
+    "good", "bad", "really", "like", "better", "worth",
     "buy", "bought", "recommend", "recommended", "definitely",
     "overall", "experience", "pretty", "quite", "actually",
     "honestly", "personally", "basically", "totally", "great", "best",
     "able", "also", "another", "around", "back", "even", "still",
 }
 # fmt: on
+
+# Noun anchors for bigram filtering: a bigram (left, right) is kept only when
+# right is in this set, ensuring phrases like "smooth combat" / "skill tree"
+# rather than noise like "game really" or "bad stuff".
+GAME_NOUNS: frozenset[str] = frozenset({
+    # Gameplay systems
+    "combat", "gameplay", "mechanics", "controls", "movement",
+    "progression", "leveling", "crafting", "building", "exploration",
+    "stealth", "shooting", "platforming", "puzzles", "boss", "bosses",
+    "enemies", "enemy", "ai", "physics",
+    # Economy / progression
+    "loot", "drops", "grinding", "microtransactions", "mtx",
+    "dlc", "paywall", "monetization", "shop", "currency", "grind",
+    # World / narrative
+    "story", "narrative", "lore", "writing", "dialogue", "cutscenes",
+    "map", "dungeon", "biome", "characters", "character", "protagonist", "npc",
+    # Technical
+    "performance", "fps", "framerate", "stuttering", "lag", "crashes",
+    "crash", "optimization", "loading", "graphics", "visuals",
+    "resolution", "textures", "lighting", "shadows",
+    # Audio
+    "music", "soundtrack", "audio", "sound", "voice", "voiceovers",
+    # Social
+    "multiplayer", "coop", "pvp", "matchmaking", "lobby", "servers", "community",
+    # Content
+    "replayability", "endgame", "difficulty", "modes", "campaign",
+    # Value
+    "value", "price", "hours",
+})
 
 SENTIMENT_TIERS: list[tuple[bool, float, float, str]] = [
     (True,  0.85, 1.01, "overwhelmingly_positive"),
@@ -323,8 +352,9 @@ def _clean_batch(texts: list[str]) -> list[tuple[list[str], list[str]]]:
 def clean_text(text: str, extra_stopwords: set[str] = frozenset()) -> tuple[list[str], list[str]]:
     """Return (unigrams, bigrams) after cleaning.
 
-    Bigrams are formed from adjacent unigrams that survive stopword filtering,
-    so each component word is already meaningful (e.g. "open world", "skill tree").
+    Bigrams require the right-hand token to be in GAME_NOUNS, ensuring phrases
+    are anchored to a concrete game concept (e.g. "smooth combat", "open world",
+    "skill tree") rather than two generic adjectives or fillers.
     """
     text = _RE_URL.sub(" ", text)
     text = text.lower()
@@ -333,7 +363,11 @@ def clean_text(text: str, extra_stopwords: set[str] = frozenset()) -> tuple[list
     text = _RE_WHITESPACE.sub(" ", text).strip()
     stop = STOPWORDS if not extra_stopwords else STOPWORDS | extra_stopwords
     tokens = [tok for tok in text.split() if len(tok) >= 3 and tok not in stop]
-    bigrams = [f"{tokens[i]} {tokens[i+1]}" for i in range(len(tokens) - 1)]
+    bigrams = [
+        f"{tokens[i]} {tokens[i+1]}"
+        for i in range(len(tokens) - 1)
+        if tokens[i+1] in GAME_NOUNS
+    ]
     return tokens, bigrams
 
 
@@ -556,22 +590,27 @@ async def run_fetch_games(
                         tag_candidates.append(g)
                 per_tag_candidates.append(tag_candidates)
 
-            # Flatten, enrich all concurrently, then re-split by tag
+            # Flatten, enrich all concurrently (skip games that already have a count), then re-split by tag
             flat = [g for lst in per_tag_candidates for g in lst]
 
             async def enrich(game: dict) -> dict:
+                if game.get("reviews", 0) > 0:
+                    return game
                 count = await _fetch_review_count(session, game["appid"], rev_rate_limiter)
                 return {**game, "reviews": count}
 
-            flat_enriched = await asyncio.gather(*[enrich(g) for g in flat])
+            flat_enriched = list(await asyncio.gather(*[enrich(g) for g in flat]))
 
-            # Re-split enriched results back into per-tag lists
+            # Re-split enriched results back into per-tag lists and update the tag cache
             enriched_by_tag: list[list[dict]] = []
             idx = 0
-            for tag_candidates in per_tag_candidates:
+            for genre, tag_candidates in zip(genres, per_tag_candidates):
                 n = len(tag_candidates)
-                enriched_by_tag.append(list(flat_enriched[idx:idx + n]))
+                enriched_by_tag.append(flat_enriched[idx:idx + n])
                 idx += n
+            # Persist review counts back into each tag's cache so subsequent calls skip enrichment
+            for genre, enriched_list in zip(genres, enriched_by_tag):
+                _save_tag_cache(genre, enriched_list)
             genre_results = enriched_by_tag
 
     # Deduplicate across tag lists before applying min_reviews filter and cap

@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScrapeCloud</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css?v=2" />
+  <script src="/app.js?v=5"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+</head>
+<body>
+<div class="layout" x-data="scrapeApp()">
+
+  <!-- ===== NAVBAR ===== -->
+  <nav class="navbar">
+    <span class="navbar-brand">ScrapeCloud</span>
+    <span class="navbar-tag">Steam review analysis</span>
+    <div class="navbar-spacer"></div>
+
+    <!-- Progress (only while running) -->
+    <template x-if="isRunning">
+      <div class="navbar-progress">
+        <div class="progress-row">
+          <span>Games</span>
+          <div class="progress-bar-wrap">
+            <div class="progress-bar-fill" :style="`width:${gamesProgressPct}%`"></div>
+          </div>
+          <span x-text="`${progress.games_done}/${progress.games_total}`"></span>
+        </div>
+        <div class="progress-row">
+          <span>Reviews</span>
+          <div class="progress-bar-wrap">
+            <div class="progress-bar-fill" style="width:100%;animation:pulse 1.5s ease-in-out infinite;"></div>
+          </div>
+          <span x-text="fmtNum(progress.reviews_done)"></span>
+        </div>
+      </div>
+    </template>
+
+    <!-- Status badge -->
+    <template x-if="runStatus === 'done'">
+      <span style="font-size:11px;color:var(--positive);font-weight:600;">&#10003; Done</span>
+    </template>
+    <template x-if="runStatus === 'error'">
+      <span style="font-size:11px;color:var(--negative);font-weight:600;">&#10005; Error</span>
+    </template>
+  </nav>
+
+  <!-- ===== COL 0: FILTERS ===== -->
+  <aside class="col">
+    <div class="section-title">Genres</div>
+
+    <!-- Selected chips (always visible) -->
+    <template x-if="selectedGenres.length">
+      <div class="chip-list" style="margin-bottom:4px;">
+        <template x-for="name in selectedGenres" :key="name">
+          <span class="chip active" x-text="name" @click="toggleGenre(name)">
+          </span>
+        </template>
+      </div>
+    </template>
+
+    <!-- Pinned shortlist -->
+    <div class="chip-list">
+      <template x-for="name in pinnedTags" :key="name">
+        <template x-if="!isGenreSelected(name)">
+          <span class="chip" x-text="name" @click="toggleGenre(name)"></span>
+        </template>
+      </template>
+    </div>
+
+    <!-- Tag search (full 446) -->
+    <div style="margin-top:6px;">
+      <span
+        style="font-size:11px;color:var(--text-muted);cursor:pointer;user-select:none;"
+        @click="showTagSearch = !showTagSearch"
+        x-text="showTagSearch ? '▲ Hide tag search' : '▼ Search all tags…'"
+      ></span>
+    </div>
+    <template x-if="showTagSearch">
+      <div>
+        <input type="text" placeholder="Filter tags…" x-model="genreSearch" style="margin-bottom:6px;" />
+        <div class="chip-list">
+          <template x-for="tag in tags.filter(t => !isGenreSelected(t.name) && (!genreSearch.trim() || t.name.toLowerCase().includes(genreSearch.toLowerCase().trim()))).slice(0, 60)" :key="tag.id">
+            <span class="chip" x-text="tag.name" @click="toggleGenre(tag.name)"></span>
+          </template>
+        </div>
+      </div>
+    </template>
+
+    <div class="section-title" style="margin-top:8px;">Settings</div>
+    <div class="settings-row">
+      <span class="settings-label">Max games</span>
+      <input type="number" x-model.number="maxGames" min="1" />
+    </div>
+    <div class="settings-row">
+      <span class="settings-label">Min reviews</span>
+      <input type="number" x-model.number="minReviews" min="0" />
+    </div>
+
+    <button
+      class="btn btn-primary"
+      :disabled="!selectedGenres.length || isRunning"
+      @click="fetchGames"
+      style="margin-top:4px;"
+    >
+      <template x-if="runStatus === 'fetching_games'">
+        <span class="spinner"></span>
+      </template>
+      1. Fetch Games
+    </button>
+
+    <div class="section-title" style="margin-top:8px;">Stopwords</div>
+    <textarea
+      class="stopwords-area"
+      placeholder="One term per line…"
+      x-model="stopwordsText"
+      @input="onStopwordsInput"
+    ></textarea>
+    <button
+      class="btn btn-secondary"
+      :disabled="!stopwordsDirty"
+      @click="saveStopwords"
+    >Save Stopwords</button>
+  </aside>
+
+  <!-- ===== COL 1: GAMES ===== -->
+  <div class="col">
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <div class="section-title">Games</div>
+      <template x-if="games.length">
+        <span
+          style="font-size:11px;color:var(--text-muted);cursor:pointer;"
+          @click="toggleAllGames"
+          x-text="games.every(g => checkedGames[g.name]) ? 'Deselect all' : 'Select all'"
+        ></span>
+      </template>
+    </div>
+
+    <button
+      class="btn btn-primary"
+      :disabled="!checkedGamesList.length || isRunning"
+      @click="startRun"
+    >
+      <template x-if="runStatus === 'running'">
+        <span class="spinner"></span>
+      </template>
+      2. Generate
+    </button>
+
+    <div class="game-list">
+      <template x-if="!games.length">
+        <div class="empty-state">Fetch games to start</div>
+      </template>
+      <template x-for="game in games" :key="game.appid">
+        <label class="game-item">
+          <input type="checkbox" :checked="checkedGames[game.name]" @change="checkedGames[game.name] = $event.target.checked" />
+          <span class="game-name" x-text="game.name"></span>
+          <span class="game-reviews" x-text="fmtNum(game.reviews)"></span>
+        </label>
+      </template>
+    </div>
+  </div>
+
+  <!-- ===== COL 2: MAIN PANEL ===== -->
+  <div class="center-main">
+
+    <!-- Tab bar -->
+    <div class="tab-bar">
+      <template x-if="!currentResult">
+        <span style="font-size:12px;color:var(--text-muted);padding:6px 4px;">No results yet</span>
+      </template>
+      <template x-for="tab in tabs" :key="tab.key">
+        <div
+          class="tab"
+          :class="{ active: activeTab === tab.key }"
+          x-text="tab.label"
+          @click="activeTab = tab.key"
+        ></div>
+      </template>
+    </div>
+
+    <!-- Image panels -->
+    <div class="panel-img-wrap" x-show="activeTab !== 'analysis'">
+      <template x-if="activeImageUrl">
+        <img class="panel-img" :src="activeImageUrl" :key="activeImageUrl" />
+      </template>
+      <template x-if="!activeImageUrl && !isRunning">
+        <div class="empty-state">Run a scrape to generate panels</div>
+      </template>
+      <template x-if="isRunning && !currentResult">
+        <div class="empty-state"><span class="spinner"></span>&nbsp; Running…</div>
+      </template>
+    </div>
+
+    <!-- Analysis panel -->
+    <div class="analysis-panel" x-show="activeTab === 'analysis'">
+      <template x-if="currentResult && currentResult.analysis">
+
+        <div>
+          <!-- Liked -->
+          <div class="analysis-section">
+            <div class="analysis-section-title positive">Most Liked</div>
+            <table class="score-table">
+              <thead><tr><th>Term</th><th>Positive</th><th>Negative</th><th>Lift</th></tr></thead>
+              <tbody>
+                <template x-for="s in analysisLiked" :key="s.term">
+                  <tr>
+                    <td class="term" x-text="s.term"></td>
+                    <td x-text="fmtNum(s.positive_count)"></td>
+                    <td x-text="fmtNum(s.negative_count)"></td>
+                    <td><span class="badge badge-pos" x-text="s.lift.toFixed(2)"></span></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Disliked -->
+          <div class="analysis-section">
+            <div class="analysis-section-title negative">Most Disliked</div>
+            <table class="score-table">
+              <thead><tr><th>Term</th><th>Positive</th><th>Negative</th><th>Lift</th></tr></thead>
+              <tbody>
+                <template x-for="s in analysisDisliked" :key="s.term">
+                  <tr>
+                    <td class="term" x-text="s.term"></td>
+                    <td x-text="fmtNum(s.positive_count)"></td>
+                    <td x-text="fmtNum(s.negative_count)"></td>
+                    <td><span class="badge badge-neg" x-text="s.lift.toFixed(2)"></span></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Distinctive Positive -->
+          <div class="analysis-section">
+            <div class="analysis-section-title distinctive">Distinctive Positive</div>
+            <table class="score-table">
+              <thead><tr><th>Term</th><th>Positive</th><th>TF-IDF</th><th>Lift</th></tr></thead>
+              <tbody>
+                <template x-for="s in analysisDistinctivePos" :key="s.term">
+                  <tr>
+                    <td class="term" x-text="s.term"></td>
+                    <td x-text="fmtNum(s.positive_count)"></td>
+                    <td x-text="s.tfidf.toFixed(1)"></td>
+                    <td><span class="badge badge-pos" x-text="s.lift.toFixed(2)"></span></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Distinctive Negative -->
+          <div class="analysis-section">
+            <div class="analysis-section-title negative">Distinctive Negative</div>
+            <table class="score-table">
+              <thead><tr><th>Term</th><th>Negative</th><th>TF-IDF</th><th>Lift</th></tr></thead>
+              <tbody>
+                <template x-for="s in analysisDistinctiveNeg" :key="s.term">
+                  <tr>
+                    <td class="term" x-text="s.term"></td>
+                    <td x-text="fmtNum(s.negative_count)"></td>
+                    <td x-text="s.tfidf.toFixed(1)"></td>
+                    <td><span class="badge badge-neg" x-text="s.lift.toFixed(2)"></span></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Concepts -->
+          <div class="analysis-section" x-show="analysisConcepts.length > 0">
+            <div class="analysis-section-title" style="color:var(--accent)">Concepts</div>
+            <table class="score-table">
+              <thead><tr><th>Concept</th><th>Positive</th><th>Negative</th><th>Sentiment</th><th>Lift</th></tr></thead>
+              <tbody>
+                <template x-for="c in analysisConcepts" :key="c.name">
+                  <tr>
+                    <td class="term" x-text="c.name"></td>
+                    <td x-text="fmtNum(c.positive_count)"></td>
+                    <td x-text="fmtNum(c.negative_count)"></td>
+                    <td>
+                      <div class="sentiment-bar">
+                        <div class="sentiment-fill" :style="`width:${(c.sentiment_ratio*100).toFixed(0)}%`"></div>
+                      </div>
+                    </td>
+                    <td><span class="badge" :class="c.lift>0?'badge-pos':'badge-neg'" x-text="c.lift.toFixed(2)"></span></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+      </template>
+      <template x-if="!currentResult || !currentResult.analysis">
+        <div class="empty-state">Analysis available after a fresh run</div>
+      </template>
+    </div>
+
+    <!-- Log terminal -->
+    <div class="log-wrap" x-ref="logEl">
+      <template x-for="(line, i) in log" :key="i">
+        <div class="log-line" :class="{ error: line.error }" x-text="line.text"></div>
+      </template>
+      <template x-if="!log.length">
+        <div class="log-line" style="color:var(--text-muted);">Waiting for run…</div>
+      </template>
+    </div>
+  </div>
+
+  <!-- ===== COL 3: RUN DETAILS ===== -->
+  <aside class="col">
+    <div class="section-title">Run Details</div>
+
+    <!-- Current run stats -->
+    <template x-if="currentResult">
+      <div class="stats-block">
+        <div class="stat-row"><span class="stat-label">Timestamp</span><span class="stat-value" style="font-size:10px;" x-text="formatTs(currentResult.timestamp)"></span></div>
+        <div class="stat-row"><span class="stat-label">Reviews</span><span class="stat-value" x-text="fmtNum(currentResult.review_count)"></span></div>
+        <div class="stat-row"><span class="stat-label">Games</span><span class="stat-value" x-text="currentResult.game_names.length"></span></div>
+        <div class="stat-row"><span class="stat-label">Genres</span><span class="stat-value" style="font-size:11px;" x-text="currentResult.genres.join(', ')"></span></div>
+      </div>
+
+      <!-- Per-game review counts -->
+      <div class="section-title" style="margin-top:8px;">Per Game</div>
+      <div style="display:flex;flex-direction:column;gap:3px;">
+        <template x-for="[name, count] in Object.entries(currentResult.game_review_counts)" :key="name">
+          <div style="display:flex;justify-content:space-between;font-size:11px;">
+            <span style="color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px;" x-text="name"></span>
+            <span style="font-family:var(--mono);font-weight:600;flex-shrink:0;" x-text="fmtNum(count)"></span>
+          </div>
+        </template>
+      </div>
+    </template>
+
+    <template x-if="!currentResult">
+      <div class="empty-state">No run selected</div>
+    </template>
+
+    <!-- Past runs -->
+    <div class="section-title" style="margin-top:8px;">Past Runs</div>
+    <div class="run-list">
+      <template x-if="!runs.length">
+        <div class="empty-state">No past runs</div>
+      </template>
+      <template x-for="run in runs" :key="run.run_id">
+        <div
+          class="run-item"
+          :class="{ active: currentResult && currentResult.run_id === run.run_id }"
+          @click="selectRun(run.run_id)"
+        >
+          <div class="run-genres" x-text="run.genres.join(', ') || '(no genres)'"></div>
+          <div class="run-ts" x-text="formatTs(run.timestamp)"></div>
+          <div class="run-info" x-text="`${fmtNum(run.review_count)} reviews · ${run.game_names.length} games`"></div>
+        </div>
+      </template>
+    </div>
+  </aside>
+
+</div>
+
+<style>
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .4; }
+}
+</style>
+</body>
+</html>
